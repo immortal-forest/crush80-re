@@ -65,17 +65,20 @@ struct Paths {
     pidfile: String,
     status: String,
     cava_conf: String,
+    level: String, // the user's own lighting level, kept across restarts (we hold the board at 9)
 }
 
 fn paths() -> Paths {
     let home = std::env::var("HOME").unwrap_or_default();
     let run = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
+    let state = std::env::var("XDG_STATE_HOME").unwrap_or_else(|_| format!("{home}/.local/state"));
     Paths {
         colors: format!("{home}/.config/quickshell/astralis/colors/Colors.json"),
         flags: format!("{home}/.cache/astralis/flags.json"),
         pidfile: format!("{run}/crush80.pid"),
         status: format!("{run}/crush80.status"),
         cava_conf: format!("{run}/crush80-cava.conf"),
+        level: format!("{state}/crush80-level"),
     }
 }
 
@@ -370,7 +373,10 @@ struct Board {
 }
 
 impl Board {
-    fn open(path: &str) -> Result<Board, Gone> {
+    /// `known`: the user's level if we already know it. A board reading 9 is most likely still held
+    /// there by us (a reconnect, or a restart after a crash), so 9 only counts as the user's own
+    /// level when nothing else is known.
+    fn open(path: &str, known: Option<u8>) -> Result<Board, Gone> {
         let f = OpenOptions::new().read(true).write(true).open(path)?;
         let mut b =
             Board { f, last: None, direct: false, mask: 0, gamma: false, bright: 9, user_level: 9, stock_due: true };
@@ -379,7 +385,8 @@ impl Board {
         if b.direct {
             b.mask = r[8];
             b.gamma = r[11] != 0;
-            b.user_level = b.x(&[0x08, 3, 1])?[3];
+            let now = b.x(&[0x08, 3, 1])?[3];
+            b.user_level = if now == 9 { known.unwrap_or(9) } else { now };
             b.pin_level()?;
         }
         Ok(b)
@@ -838,6 +845,8 @@ fn daemon(p: &Paths) -> i32 {
     let (mut next_try, mut next_check, mut next_stat) = (t0, t0, t0);
     let (mut frames, mut fps, mut fps_at) = (0u32, 0.0f64, t0);
     let mut state = String::new();
+    // the user's own lighting level: survives reconnects (memory) and restarts (file)
+    let mut user_level: Option<u8> = fs::read_to_string(&p.level).ok().and_then(|s| s.trim().parse().ok());
     let mut status = |s: String| {
         if s != state {
             let _ = fs::write(&p.status, format!("{s}\n"));
@@ -900,7 +909,7 @@ fn daemon(p: &Paths) -> i32 {
                 }
                 continue;
             }
-            match node().map(|n| Board::open(&n)) {
+            match node().map(|n| Board::open(&n, user_level)) {
                 Some(Ok(b)) if b.direct => {
                     eprintln!("crush80: keyboard connected (direct mode, firmware gamma {})", b.gamma);
                     board = Some(b);
@@ -918,6 +927,13 @@ fn daemon(p: &Paths) -> i32 {
             }
         }
         let b = board.as_mut().unwrap();
+        if user_level != Some(b.user_level) {
+            user_level = Some(b.user_level);
+            if let Some(dir) = std::path::Path::new(&p.level).parent() {
+                let _ = fs::create_dir_all(dir);
+            }
+            let _ = fs::write(&p.level, format!("{}\n", b.user_level));
+        }
 
         let res: Result<(), Gone> = (|| {
             if flags.lights == Lights::Off {
