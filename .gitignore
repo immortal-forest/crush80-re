@@ -1,0 +1,17 @@
+# vendor firmware and anything derived from it: never published
+images/
+build/
+decomp/
+mock/original.txt
+mock/patched.txt
+mock/result.txt
+# personal keymap backups and VIA exports/definitions
+backups/
+/*.json
+# third-party tools (Ghidra, JDK, other projects' code) and Ghidra databases
+tools/
+ghidra-projects/
+# build output
+host/target/
+__pycache__/
+*.pyc

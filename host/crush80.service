@@ -1,0 +1,16 @@
+# Crush80 keyboard lights: `crush80 daemon` owns the board (per-key, our direct-mode firmware),
+# follows the wallpaper and the music, re-sends after a KVM switch or power cycle, waits while the
+# board is away. install.sh puts this in ~/.config/systemd/user. Stop it before flashing:
+# systemctl --user stop crush80
+[Unit]
+Description=Crush80 keyboard lights
+After=pipewire.service
+
+[Service]
+ExecStart=%h/.local/bin/crush80 daemon
+Restart=on-failure
+RestartSec=5
+Nice=5
+
+[Install]
+WantedBy=default.target

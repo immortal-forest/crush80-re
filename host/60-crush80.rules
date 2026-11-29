@@ -1,0 +1,5 @@
+# Wobkey Crush80 (2.4G dongle 320f:5088, cable 320f:5055): let the logged-in user talk
+# VIA raw HID to it, for the crush80 lights daemon (host/ in ~/dev/crush80-re).
+# Install: sudo install -m644 60-crush80.rules /etc/udev/rules.d/   (install.sh prints this)
+#          sudo udevadm control --reload && sudo udevadm trigger
+KERNEL=="hidraw*", ATTRS{idVendor}=="320f", ATTRS{idProduct}=="5088|5055", TAG+="uaccess"
