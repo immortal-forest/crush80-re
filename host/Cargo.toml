@@ -2,11 +2,10 @@
 name = "crush80"
 version = "1.0.0"
 edition = "2021"
-description = "Crush80 keyboard lights for astralis (per-key, needs our direct-mode firmware)"
+description = "Per-key lights for the Wobkey Crush80: theme colours, effects, music viz, typing effects (needs our direct-mode firmware)"
 
 [dependencies]
 libc = "0.2"
-serde = "1"
 serde_json = { version = "1", features = ["preserve_order"] }
 
 [profile.release]

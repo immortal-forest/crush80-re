@@ -1,0 +1,6 @@
+# Optional: let the logged-in user read the Crush80's key presses (/dev/input/event*), for the
+# crush80 daemon's typing effects (typing = glow | ripple) and idle fade (idle = N). Only this
+# keyboard (2.4G dongle 320f:5088, cable 320f:5055), only while you're the active session (uaccess).
+# Install: sudo install -m644 61-crush80-keys.rules /etc/udev/rules.d/
+#          sudo udevadm control --reload && sudo udevadm trigger
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{idVendor}=="320f", ATTRS{idProduct}=="5088|5055", TAG+="uaccess"

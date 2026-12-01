@@ -31,20 +31,29 @@ colour values, no host gamma), then scale with the keyboard's brightness. Nothin
 to flash: a power cycle returns everything to stock.
 
 ## Lights daemon (`host/`)
-`crush80`, a small Rust daemon, drives the keys from the desktop: the astralis wallpaper colours, or a
-rainbow, either still or playing whatever sound is on. It is the only program that talks to the board while
-it runs, so stop it before flashing or running `per_key.py`.
+`crush80`, a small Rust daemon, drives the keys from the desktop on its own (no shell or rice needed). Colours
+come from any JSON theme file (pywal's `~/.cache/wal/colors.json` by default, so they follow the wallpaper),
+your own colours or a rainbow. At rest the board shows a gradient, a drifting wave, a slow breath or one
+colour; with music on it plays whatever sound is on (bars, columns or a whole-board pulse) and settles back
+when it stops. Optional typing effects (glow, ripple) and an idle fade read the keyboard's key presses. It is
+the only program that talks to the board while it runs, so stop it before flashing or running `per_key.py`.
 ```
 host/install.sh                    # build, install ~/.local/bin/crush80, run it as a systemd user service
 host/install.sh --remove           # stop and remove it
 crush80 status                     # what it is doing; while music plays: frame rate, sensitivity, bar heights
-crush80 lights still|music|off     # also in astralis: Settings → Appearance → Keyboard
-crush80 colors wall|rgb
+crush80 toggle                     # music on/off (bind it to a key)
+crush80 lights still|music|off
+crush80 colors theme|custom|rainbow
 crush80 brightness 5-100
+crush80 set still wave             # any setting; `crush80 config` lists them all with what they take
 systemctl --user stop crush80      # before flashing; start it again afterwards
 ```
-While running it holds the board's lighting level at 9 and does brightness in the colours, then puts your level
-back when it stops. Its look and sensitivity values sit at the top of the music section in `host/src/main.rs`.
+Settings live in `~/.config/crush80/config` (written with comments on first run; edit by hand or with
+`crush80 set`, the daemon notices within a second). Typing effects and the idle fade need the optional
+`host/61-crush80-keys.rules` (lets your session read this keyboard's key presses; install.sh prints the
+command). While running it holds the board's lighting level at 9 and does brightness in the colours, then
+puts your level back when it stops. The music tuning values sit at the top of the music section in
+`host/src/main.rs`.
 
 ## Build, test, flash
 ```

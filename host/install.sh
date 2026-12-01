@@ -2,7 +2,7 @@
 # Build the crush80 lights daemon and run it as a systemd user service.
 #   ./install.sh            build, install ~/.local/bin/crush80 + ~/.config/systemd/user/crush80.service, (re)start it
 #   ./install.sh --remove   stop it and remove both
-# The udev rule (access to the keyboard without root) needs sudo once; the script prints the command.
+# The udev rules (access to the keyboard without root) need sudo once; the script prints the commands.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 bin="$HOME/.local/bin/crush80"
@@ -33,3 +33,8 @@ if [ ! -e /etc/udev/rules.d/60-crush80.rules ]; then
     echo "one more step, so it can reach the keyboard:"
     echo "  sudo install -m644 '$here/60-crush80.rules' /etc/udev/rules.d/ && sudo udevadm control --reload && sudo udevadm trigger"
 fi
+if [ ! -e /etc/udev/rules.d/61-crush80-keys.rules ]; then
+    echo "optional, for typing effects and idle fade (lets it read this keyboard's key presses):"
+    echo "  sudo install -m644 '$here/61-crush80-keys.rules' /etc/udev/rules.d/ && sudo udevadm control --reload && sudo udevadm trigger"
+fi
+echo "settings: ~/.config/crush80/config (crush80 config lists them)"

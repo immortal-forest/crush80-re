@@ -1,44 +1,52 @@
-//! crush80 - the Wobkey Crush80's lights follow astralis (per-key, needs our direct-mode firmware).
+//! crush80 - per-key lights for the Wobkey Crush80 (needs our direct-mode firmware).
 //!
 //! One daemon (systemd user unit crush80.service) is the only process that talks to the board and
-//! renders every frame: pacing has to follow the link (cable ~60 fps, 2.4G dongle ~13 full frames/s)
-//! and the lights must keep going while the shell reloads. The shell only stores the settings in
-//! ~/.cache/astralis/flags.json (kbdLights, kbdColors, kbdBrightness); the CLI edits the same keys
-//! and pokes the daemon with SIGUSR1.
+//! renders every frame: pacing has to follow the link (cable ~60 fps, 2.4G dongle ~13 full frames/s).
+//! It stands on its own: settings live in ~/.config/crush80/config (plain `key = value`, written with
+//! comments on first run; `crush80 set` edits it, the daemon notices within a second), colours come
+//! from any JSON theme file (pywal/wallust/matugen output; pywal's ~/.cache/wal/colors.json by
+//! default), custom colours or a rainbow.
 //!
 //! Board protocol: VIA raw HID (usage page 0xFF60), 32-byte reports, strictly one at a time (the
 //! dongle drops a report while its radio is busy). Direct mode = 07 7F ...: FD query (reply bytes
 //! 4..11 = R G B 03 mask 109 92 gamma*10), FE <mask> (bit 0 keys 0-91, bit 1 side bars + logo
 //! 92-108), <first> <n<=9> RGB... Direct state lives in the keyboard's RAM: a power cycle or KVM
 //! switch brings the stock effect back, so the mask is checked every few seconds. The stock effect
-//! underneath is kept on static + the wallpaper hue (saved to flash only when it changes), so a cold
+//! underneath is kept on static + the main colour (saved to flash only when it changes), so a cold
 //! boot already shows roughly the right colour. While running, the board's own lighting level is held
-//! at 9 (RAM only) and brightness is done in the colour values (kbdBrightness); the user's level comes
-//! back on exit and is what every flash save stores. Firmware and protocol: the rest of this repo.
+//! at 9 (RAM only) and brightness is done in the colour values; the user's level comes back on exit
+//! and is what every flash save stores. Firmware and protocol: the rest of this repo.
+//!
+//! Typing effects and idle dimming read the keyboard's key presses (/dev/input), which needs
+//! host/61-crush80-keys.rules; without it they stay off and `crush80 status` says so.
 
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-const USAGE: &str = "crush80 - the Wobkey Crush80's lights follow astralis (per-key, needs our direct-mode firmware)
+const USAGE: &str = "crush80 - per-key lights for the Wobkey Crush80 (needs our direct-mode firmware)
 
   crush80 daemon               own the keyboard (systemd user unit crush80.service runs it)
   crush80 lights still|music|off
-                               still = a resting look; music = the board plays whatever sound is on and
-                               settles back to the still look when it stops; off = the keyboard's own effect
-  crush80 colors wall|rgb      wall = the wallpaper's colours (a gradient across the board, bars that climb
-                               from its main colour into its accent); rgb = a rainbow drifting across the board
-  crush80 brightness 5-100     master brightness, in percent (the board itself is held at full while running)
-  crush80 wall                 re-read the wallpaper now (setwall runs it)
+  crush80 toggle               music on/off (off goes to the still look)
+  crush80 colors theme|custom|rainbow
+  crush80 brightness 5-100     master brightness, in percent
+  crush80 set <key> <value>    change any setting (crush80 config lists them)
+  crush80 get <key>
+  crush80 config               every setting: its value, what it takes
+  crush80 wall                 re-read the theme file now (the daemon also notices on its own)
   crush80 status               what the daemon and the keyboard are doing
 
-Settings live in astralis's ~/.cache/astralis/flags.json (kbdLights, kbdColors, kbdBrightness), shared with
-Settings → Appearance → Keyboard. Stop the daemon before flashing: systemctl --user stop crush80.
-Needs host/60-crush80.rules in /etc/udev/rules.d (install.sh prints the command). CRUSH80_INPUT swaps cava's [input] block (null-sink tests).";
+Settings: ~/.config/crush80/config (written with comments on first run; edit it by hand or with `set`).
+Stop the daemon before flashing: systemctl --user stop crush80.
+Needs host/60-crush80.rules in /etc/udev/rules.d (install.sh prints the command); typing effects and
+idle dimming also need host/61-crush80-keys.rules. CRUSH80_INPUT swaps cava's [input] block (null-sink tests).";
 
 const NLED: usize = 109;
 const NKEYS: usize = 92;
@@ -47,8 +55,10 @@ const SIDE_R: std::ops::Range<usize> = 98..104;
 const LOGO: std::ops::Range<usize> = 104..109;
 const IDS: [&str; 2] = ["320F:5088", "320F:5055"]; // 2.4G dongle, cable
 const VIA_RAW: [u8; 5] = [0x06, 0x60, 0xff, 0x09, 0x61]; // report descriptor of the VIA interface
-const RAINBOW_S: f64 = 20.0; // seconds for the rainbow to drift once across the board
-const RAINBOW_FPS: f64 = 12.0; // plenty for a slow drift; spares the dongle's radio
+const WAVE_S: f64 = 20.0; // seconds for a wave to drift once across the board, at speed 100
+const BREATHE_S: f64 = 6.0; // one breath, at speed 100
+const ANIM_FPS: f64 = 12.0; // plenty for a slow drift; spares the dongle's radio
+const TYPING_FPS: f64 = 30.0;
 
 static POKE: AtomicBool = AtomicBool::new(true);
 static QUIT: AtomicBool = AtomicBool::new(false);
@@ -60,8 +70,8 @@ extern "C" fn on_term(_: libc::c_int) {
 }
 
 struct Paths {
-    colors: String,
-    flags: String,
+    home: String,
+    config: String,
     pidfile: String,
     status: String,
     cava_conf: String,
@@ -72,14 +82,324 @@ fn paths() -> Paths {
     let home = std::env::var("HOME").unwrap_or_default();
     let run = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
     let state = std::env::var("XDG_STATE_HOME").unwrap_or_else(|_| format!("{home}/.local/state"));
+    let conf = std::env::var("XDG_CONFIG_HOME").unwrap_or_else(|_| format!("{home}/.config"));
     Paths {
-        colors: format!("{home}/.config/quickshell/astralis/colors/Colors.json"),
-        flags: format!("{home}/.cache/astralis/flags.json"),
+        config: format!("{conf}/crush80/config"),
         pidfile: format!("{run}/crush80.pid"),
         status: format!("{run}/crush80.status"),
         cava_conf: format!("{run}/crush80-cava.conf"),
         level: format!("{state}/crush80-level"),
+        home,
     }
+}
+
+// ── settings ─────────────────────────────────────────────────────────────────
+enum Check {
+    Words(&'static [&'static str]),
+    Num(f64, f64),
+    Color(&'static [&'static str]), // one of these words, or #rrggbb
+    Colors,                         // one or more #rrggbb
+    Any,
+}
+
+struct Spec {
+    key: &'static str,
+    default: &'static str,
+    check: Check,
+    help: &'static str,
+    head: &'static str, // comment block written above this key in a fresh config
+}
+
+const SPECS: &[Spec] = &[
+    Spec { key: "lights", default: "music", check: Check::Words(&["still", "music", "off"]),
+        help: "still | music (plays whatever sound is on, still look when quiet) | off (the board's own effect)",
+        head: "# crush80 settings. `crush80 set <key> <value>` edits this file, or edit it by hand:\n# the daemon picks changes up within a second. `crush80 config` lists every key." },
+    Spec { key: "brightness", default: "100", check: Check::Num(5.0, 100.0), help: "master brightness, percent", head: "" },
+
+    Spec { key: "colors", default: "theme", check: Check::Words(&["theme", "custom", "rainbow"]),
+        help: "theme (colours from theme.file, so they follow your wallpaper) | custom | rainbow",
+        head: "\n# ── colours ──" },
+    Spec { key: "theme.file", default: "~/.cache/wal/colors.json", check: Check::Any,
+        help: "any JSON with hex colours: pywal, wallust, matugen output, ...", head: "" },
+    Spec { key: "theme.from", default: "color4", check: Check::Any,
+        help: "a key in theme.file (color4, primary, source_color, ...) or a #hex colour", head: "" },
+    Spec { key: "theme.to", default: "color2", check: Check::Any, help: "where the gradient ends", head: "" },
+    Spec { key: "theme.logo", default: "color3", check: Check::Any, help: "the logo's colour", head: "" },
+    Spec { key: "custom", default: "#ff3c00 #ffc400", check: Check::Colors,
+        help: "colors = custom: one colour = solid, more = gradient stops", head: "" },
+    Spec { key: "saturation", default: "100", check: Check::Num(0.0, 100.0), help: "0 = white, 100 = full colour", head: "" },
+
+    Spec { key: "still", default: "gradient", check: Check::Words(&["gradient", "solid", "wave", "breathe"]),
+        help: "gradient | solid (the first colour) | wave (the gradient drifts across) | breathe (slow pulse)",
+        head: "\n# ── the still look ──" },
+    Spec { key: "direction", default: "horizontal", check: Check::Words(&["horizontal", "vertical", "diagonal", "center"]),
+        help: "which way the gradient runs; center = from the middle out", head: "" },
+    Spec { key: "speed", default: "100", check: Check::Num(10.0, 500.0), help: "wave / breathe speed, percent", head: "" },
+    Spec { key: "sides", default: "on", check: Check::Words(&["on", "off"]), help: "the side light bars", head: "" },
+    Spec { key: "logo", default: "on", check: Check::Words(&["on", "off"]), help: "the logo", head: "" },
+
+    Spec { key: "music.style", default: "bars", check: Check::Words(&["bars", "columns", "pulse"]),
+        help: "bars (rise from the space row) | columns (each column glows with its band) | pulse (the whole board beats)",
+        head: "\n# ── music ──" },
+    Spec { key: "music.layout", default: "center", check: Check::Words(&["center", "left"]),
+        help: "center = bass in the middle, treble at both ends; left = bass on the left", head: "" },
+    Spec { key: "music.colors", default: "rise", check: Check::Words(&["rise", "still"]),
+        help: "rise = a bar changes colour as it climbs; still = bars take the still look's colours", head: "" },
+    Spec { key: "music.peaks", default: "on", check: Check::Words(&["on", "off"]), help: "falling peak markers above the bars", head: "" },
+    Spec { key: "music.glow", default: "15", check: Check::Num(0.0, 60.0), help: "unlit keys, percent (0 = dark)", head: "" },
+    Spec { key: "music.reach", default: "4.5", check: Check::Num(1.0, 6.0),
+        help: "how high (rows of 6) the tallest bars should keep reaching; sensitivity follows it", head: "" },
+    Spec { key: "music.quiet", default: "3", check: Check::Num(0.5, 60.0), help: "seconds of silence before the still look comes back", head: "" },
+    Spec { key: "music.source", default: "auto", check: Check::Any, help: "pipewire source for cava (auto = what's playing)", head: "" },
+
+    Spec { key: "typing", default: "off", check: Check::Words(&["off", "glow", "ripple"]),
+        help: "off | glow (a pressed key lights up and fades) | ripple (a ring spreads from it)",
+        head: "\n# ── keys you press (need host/61-crush80-keys.rules) ──" },
+    Spec { key: "typing.color", default: "white", check: Check::Color(&["white", "from", "to"]),
+        help: "white | from / to (the gradient's ends) | #hex", head: "" },
+    Spec { key: "typing.fade", default: "0.8", check: Check::Num(0.1, 5.0), help: "seconds", head: "" },
+    Spec { key: "idle", default: "0", check: Check::Num(0.0, 240.0),
+        help: "minutes without a key press before the lights fade out (not while music plays); 0 = never", head: "" },
+];
+
+fn spec(key: &str) -> Option<&'static Spec> {
+    SPECS.iter().find(|s| s.key == key)
+}
+
+fn is_hex(s: &str) -> bool {
+    s.len() == 7 && s.starts_with('#') && s[1..].chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn check(sp: &Spec, v: &str) -> Result<(), String> {
+    let ok = match &sp.check {
+        Check::Words(w) => w.contains(&v),
+        Check::Num(lo, hi) => v.parse::<f64>().is_ok_and(|n| n >= *lo && n <= *hi),
+        Check::Color(w) => w.contains(&v) || is_hex(v),
+        Check::Colors => !v.is_empty() && v.split_whitespace().all(is_hex),
+        Check::Any => !v.is_empty(),
+    };
+    ok.then_some(()).ok_or_else(|| format!("{} takes {}", sp.key, takes(sp)))
+}
+
+fn takes(sp: &Spec) -> String {
+    match &sp.check {
+        Check::Words(w) => w.join(" | "),
+        Check::Num(lo, hi) => format!("{lo}-{hi}"),
+        Check::Color(w) => format!("{} | #rrggbb", w.join(" | ")),
+        Check::Colors => "#rrggbb [#rrggbb ...]".into(),
+        Check::Any => "text".into(),
+    }
+}
+
+/// `key = value  # comment`: a comment starts at a line-leading # or at " #" + space (hex colours have no space).
+fn split_line(line: &str) -> Option<(&str, &str)> {
+    let t = line.trim();
+    if t.starts_with('#') {
+        return None;
+    }
+    let body = match t.find(" # ").or_else(|| t.strip_suffix(" #").map(|s| s.len())) {
+        Some(i) => &t[..i],
+        None => t,
+    };
+    let (k, v) = body.split_once('=')?;
+    Some((k.trim(), v.trim()))
+}
+
+fn default_config() -> String {
+    let mut out = String::new();
+    for s in SPECS {
+        if !s.head.is_empty() {
+            out.push_str(s.head);
+            out.push('\n');
+        }
+        let kv = format!("{} = {}", s.key, s.default);
+        out.push_str(&format!("{kv:<36} # {}\n", s.help));
+    }
+    out
+}
+
+fn read_map(p: &Paths) -> HashMap<String, String> {
+    let text = fs::read_to_string(&p.config).unwrap_or_default();
+    text.lines().filter_map(split_line).map(|(k, v)| (k.to_string(), v.to_string())).collect()
+}
+
+fn ensure_config(p: &Paths) -> std::io::Result<()> {
+    if fs::metadata(&p.config).is_err() {
+        if let Some(d) = std::path::Path::new(&p.config).parent() {
+            fs::create_dir_all(d)?;
+        }
+        fs::write(&p.config, default_config())?;
+    }
+    Ok(())
+}
+
+/// Change one key in place, keeping the file's comments; a key that isn't there yet is appended.
+fn write_key(p: &Paths, key: &str, value: &str) -> std::io::Result<()> {
+    ensure_config(p)?;
+    let text = fs::read_to_string(&p.config)?;
+    let mut done = false;
+    let mut out = String::new();
+    for line in text.lines() {
+        if !done && split_line(line).is_some_and(|(k, _)| k == key) {
+            let comment = line.find(" # ").map(|i| line[i..].trim_start()).unwrap_or("");
+            let kv = format!("{key} = {value}");
+            if comment.is_empty() {
+                out.push_str(&kv);
+            } else {
+                out.push_str(&format!("{kv:<36} {comment}"));
+            }
+            done = true;
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    if !done {
+        out.push_str(&format!("{key} = {value}\n"));
+    }
+    fs::write(&p.config, out)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Lights {
+    Still,
+    Music,
+    Off,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Still {
+    Gradient,
+    Solid,
+    Wave,
+    Breathe,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Style {
+    Bars,
+    Columns,
+    Pulse,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Typing {
+    Off,
+    Glow,
+    Ripple,
+}
+
+#[derive(Clone, PartialEq)]
+struct Cfg {
+    lights: Lights,
+    level: f64, // master brightness 0..1
+    colors: String,
+    theme_file: String,
+    theme_from: String,
+    theme_to: String,
+    theme_logo: String,
+    custom: Vec<String>,
+    saturation: f64,
+    still: Still,
+    direction: String,
+    speed: f64,
+    sides: bool,
+    logo: bool,
+    style: Style,
+    layout_left: bool,
+    rise: bool,
+    peaks: bool,
+    glow: f64,
+    reach: f64,
+    quiet: f64,
+    source: String,
+    typing: Typing,
+    typing_color: String,
+    typing_fade: f64,
+    idle_s: f64,
+    problems: Vec<String>,
+}
+
+fn read_cfg(p: &Paths) -> Cfg {
+    let map = read_map(p);
+    let mut problems = Vec::new();
+    let get = |k: &str, problems: &mut Vec<String>| -> String {
+        let sp = spec(k).expect("known key");
+        match map.get(k) {
+            Some(v) => match check(sp, v) {
+                Ok(()) => v.clone(),
+                Err(e) => {
+                    problems.push(e);
+                    sp.default.to_string()
+                }
+            },
+            None => sp.default.to_string(),
+        }
+    };
+    let mut g = |k: &str| get(k, &mut problems);
+    let num = |s: String| s.parse::<f64>().unwrap_or(0.0);
+    let on = |s: String| s == "on";
+    let home = p.home.clone();
+    let tilde = move |s: String| match s.strip_prefix("~/") {
+        Some(r) => format!("{home}/{r}"),
+        None => s,
+    };
+    let cfg = Cfg {
+        lights: match g("lights").as_str() {
+            "still" => Lights::Still,
+            "off" => Lights::Off,
+            _ => Lights::Music,
+        },
+        level: num(g("brightness")) / 100.0,
+        colors: g("colors"),
+        theme_file: tilde(g("theme.file")),
+        theme_from: g("theme.from"),
+        theme_to: g("theme.to"),
+        theme_logo: g("theme.logo"),
+        custom: g("custom").split_whitespace().map(String::from).collect(),
+        saturation: num(g("saturation")) / 100.0,
+        still: match g("still").as_str() {
+            "solid" => Still::Solid,
+            "wave" => Still::Wave,
+            "breathe" => Still::Breathe,
+            _ => Still::Gradient,
+        },
+        direction: g("direction"),
+        speed: num(g("speed")) / 100.0,
+        sides: on(g("sides")),
+        logo: on(g("logo")),
+        style: match g("music.style").as_str() {
+            "columns" => Style::Columns,
+            "pulse" => Style::Pulse,
+            _ => Style::Bars,
+        },
+        layout_left: g("music.layout") == "left",
+        rise: g("music.colors") == "rise",
+        peaks: on(g("music.peaks")),
+        glow: num(g("music.glow")) / 100.0,
+        reach: num(g("music.reach")),
+        quiet: num(g("music.quiet")),
+        source: g("music.source"),
+        typing: match g("typing").as_str() {
+            "glow" => Typing::Glow,
+            "ripple" => Typing::Ripple,
+            _ => Typing::Off,
+        },
+        typing_color: g("typing.color"),
+        typing_fade: num(g("typing.fade")),
+        idle_s: num(g("idle")) * 60.0,
+        problems: Vec::new(),
+    };
+    for k in map.keys() {
+        if spec(k).is_none() {
+            problems.push(format!("unknown setting {k}"));
+        }
+    }
+    Cfg { problems, ..cfg }
+}
+
+fn mtime(path: &str) -> Option<SystemTime> {
+    fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
 // ── where each LED sits ───────────────────────────────────────────────────────
@@ -148,10 +468,53 @@ fn led_positions() -> Vec<(f64, usize)> {
     out
 }
 
-/// Spectrum band for a key at x (0..1): bass in the middle of the board, treble out at both ends,
-/// mirrored like the shell's visualizer.
-fn band_of(x: f64) -> usize {
-    (((x - 0.5).abs() * 2.0 * BANDS as f64) as usize).min(BANDS - 1)
+/// Linux key code under each key LED (0 = none known), in LED order. Row 0 is the board's top row
+/// (Esc, F1-F12, the key right of F12, PrtSc/ScrLk/Pause); two- and three-LED keys repeat.
+#[rustfmt::skip]
+const LED_KEYS: [u16; NKEYS] = [
+    1, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 87, 88, 0, 99, 70, 119,
+    41, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 110, 102, 104,
+    15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 43, 111, 107, 109,
+    58, 58, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 28, 28,
+    42, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 103,
+    29, 125, 56, 57, 57, 57, 100, 0, 126, 97, 105, 108, 106,
+];
+/// The top row sends media keys on the stock layer (VIA layout): code -> LED.
+const MEDIA_KEYS: [(u16, usize); 8] = [(115, 1), (114, 2), (113, 3), (225, 5), (224, 6), (166, 10), (165, 11), (163, 12)];
+
+/// Spectrum band for a key at x (0..1).
+fn band_of(x: f64, left: bool) -> usize {
+    let b = if left { x * BANDS as f64 } else { (x - 0.5).abs() * 2.0 * BANDS as f64 };
+    (b as usize).min(BANDS - 1)
+}
+
+/// Where each LED sits along the gradient (0..1) for a direction. The side bars' LEDs are taken to
+/// run top to bottom (inferred, not walked on the board).
+fn led_t(pos: &[(f64, usize)], dir: &str) -> Vec<f64> {
+    let diag = |x: f64, r: f64| (x * WIDTH + r) / (WIDTH + (NROWS - 1) as f64);
+    let key = |x: f64, r: usize| -> f64 {
+        let rf = r as f64;
+        match dir {
+            "vertical" => rf / (NROWS - 1) as f64,
+            "diagonal" => diag(x, rf),
+            "center" => (x - 0.5).abs() * 2.0,
+            _ => x,
+        }
+    };
+    let side = |right: bool, k: usize| -> f64 {
+        let x = if right { 1.0 } else { 0.0 };
+        match dir {
+            "vertical" => k as f64 / 5.0,
+            "diagonal" => diag(x, k as f64),
+            "center" => 1.0,
+            _ => x,
+        }
+    };
+    let mut v: Vec<f64> = pos.iter().map(|&(x, r)| key(x, r)).collect();
+    v.extend(SIDE_L.enumerate().map(|(k, _)| side(false, k)));
+    v.extend(SIDE_R.enumerate().map(|(k, _)| side(true, k)));
+    v.extend(LOGO.map(|_| 0.5));
+    v
 }
 
 // ── colour ───────────────────────────────────────────────────────────────────
@@ -207,13 +570,14 @@ fn hsv_to_rgb(h: f64, s: f64, v: f64) -> Rgb {
     }
 }
 
-/// Palette colour -> the keys' (hue, sat): the wallpaper's hue, near-full saturation.
-fn led_hue(hex: &str) -> Hs {
+/// A hex colour -> the keys' (hue, sat): its hue at near-full saturation (themes' pale accents
+/// would read as white on the LEDs), times the saturation setting.
+fn led_hue(hex: &str, sat: f64) -> Hs {
     let (h, s, _) = rgb_to_hsv(hex_rgb(hex)?);
-    if s < 0.12 {
-        return None; // neutral wallpaper: white, don't invent a hue
+    if s < 0.12 || sat <= 0.0 {
+        return None; // neutral colour: white, don't invent a hue
     }
-    Some((h, 1.0 - (1.0 - s) * 0.35))
+    Some((h, (1.0 - (1.0 - s) * 0.35) * sat))
 }
 
 /// (hue, sat) -> linear RGB at perceptual level v (0..1).
@@ -242,25 +606,163 @@ fn mix_hue(a: Hs, b: Hs, t: f64) -> Hs {
     }
 }
 
-#[derive(Clone, PartialEq)]
-struct Palette {
-    a: Hs,    // source colour
-    b: Hs,    // tertiary
-    side: Hs, // secondary
-    hex: String,
+fn mix_rgb(a: Rgb, b: Rgb, t: f64) -> Rgb {
+    [0, 1, 2].map(|k| a[k] + (b[k] - a[k]) * t)
 }
 
-fn palette(p: &Paths) -> Palette {
-    let fallback =
-        Palette { a: Some((0.03, 1.0)), b: Some((0.12, 0.9)), side: Some((0.03, 1.0)), hex: "#c13503".into() };
-    let Ok(text) = fs::read_to_string(&p.colors) else { return fallback };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return fallback };
-    let Some(src) = v.get("source_color").and_then(|s| s.as_str()) else { return fallback };
-    let role = |k: &str| v.get(k).and_then(|s| s.as_str()).unwrap_or(src);
-    let a = led_hue(src);
-    let s = led_hue(role("secondary"));
-    Palette { a, b: led_hue(role("tertiary")), side: if s.is_some() { s } else { a }, hex: src.to_string() }
+#[derive(Clone, PartialEq)]
+enum Pal {
+    Stops(Vec<Hs>),
+    Rainbow(f64), // saturation
 }
+
+/// The colours, worked out from the settings (and the theme file).
+#[derive(Clone, PartialEq)]
+struct Look {
+    pal: Pal,
+    logo: Hs,
+    label: String,
+    problem: Option<String>,
+}
+
+impl Look {
+    fn at(&self, t: f64) -> Hs {
+        match &self.pal {
+            Pal::Rainbow(s) => Some((t.rem_euclid(1.0), *s)),
+            Pal::Stops(v) if v.len() == 1 => v[0],
+            Pal::Stops(v) => {
+                let seg = t.clamp(0.0, 1.0) * (v.len() - 1) as f64;
+                let i = (seg as usize).min(v.len() - 2);
+                mix_hue(v[i], v[i + 1], seg - i as f64)
+            }
+        }
+    }
+
+    /// Colour at t for a drifting wave: rainbows wrap round, gradients go back and forth.
+    fn wave(&self, t: f64) -> Hs {
+        let u = t.rem_euclid(1.0);
+        match self.pal {
+            Pal::Rainbow(_) => self.at(u),
+            _ => self.at(1.0 - (2.0 * u - 1.0).abs()),
+        }
+    }
+}
+
+/// A key's hex string from a theme file: a dotted path, else the first key of that name anywhere.
+fn find_hex(v: &serde_json::Value, key: &str) -> Option<String> {
+    if is_hex(key) {
+        return Some(key.to_string());
+    }
+    let mut cur = v;
+    let mut ok = true;
+    for part in key.split('.') {
+        match cur.get(part) {
+            Some(n) => cur = n,
+            None => {
+                ok = false;
+                break;
+            }
+        }
+    }
+    if ok {
+        if let Some(s) = cur.as_str().filter(|s| hex_rgb(s).is_some()) {
+            return Some(s.to_string());
+        }
+    }
+    fn dfs(v: &serde_json::Value, key: &str) -> Option<String> {
+        match v {
+            serde_json::Value::Object(m) => {
+                if let Some(s) = m.get(key).and_then(|x| x.as_str()).filter(|s| hex_rgb(s).is_some()) {
+                    return Some(s.to_string());
+                }
+                m.values().find_map(|c| dfs(c, key))
+            }
+            serde_json::Value::Array(a) => a.iter().find_map(|c| dfs(c, key)),
+            _ => None,
+        }
+    }
+    dfs(v, key)
+}
+
+fn look(c: &Cfg) -> Look {
+    let sat = c.saturation;
+    match c.colors.as_str() {
+        "rainbow" => Look { pal: Pal::Rainbow(sat), logo: Some((0.5, sat)), label: "rainbow".into(), problem: None },
+        "custom" => {
+            let stops: Vec<Hs> = c.custom.iter().map(|h| led_hue(h, sat)).collect();
+            Look {
+                logo: *stops.last().unwrap_or(&None),
+                pal: Pal::Stops(stops),
+                label: format!("custom {}", c.custom.join(" ")),
+                problem: None,
+            }
+        }
+        _ => {
+            let fallback = |why: String| Look {
+                pal: Pal::Stops(vec![Some((0.03, sat)), Some((0.12, 0.9 * sat))]),
+                logo: Some((0.03, sat)),
+                label: "theme (fallback orange)".into(),
+                problem: Some(why),
+            };
+            let Ok(text) = fs::read_to_string(&c.theme_file) else {
+                return fallback(format!("can't read {}", c.theme_file));
+            };
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+                return fallback(format!("{} isn't JSON", c.theme_file));
+            };
+            let Some(from) = find_hex(&v, &c.theme_from) else {
+                return fallback(format!("no colour {} in {}", c.theme_from, c.theme_file));
+            };
+            let to = find_hex(&v, &c.theme_to).unwrap_or_else(|| from.clone());
+            let logo = find_hex(&v, &c.theme_logo).unwrap_or_else(|| from.clone());
+            Look {
+                pal: Pal::Stops(vec![led_hue(&from, sat), led_hue(&to, sat)]),
+                logo: led_hue(&logo, sat),
+                label: format!("theme {from} → {to}"),
+                problem: None,
+            }
+        }
+    }
+}
+
+/// The still frame at time `secs` (per LED, linear light) and the hues it used.
+fn still_frame(c: &Cfg, l: &Look, t: &[f64], secs: f64) -> (Vec<Hs>, Vec<Rgb>) {
+    let phase = secs * c.speed / WAVE_S;
+    let breath = 0.5 - 0.5 * (secs * c.speed / BREATHE_S * std::f64::consts::TAU).cos();
+    let v = if c.still == Still::Breathe { 0.2 + 0.8 * breath } else { 1.0 };
+    let hues: Vec<Hs> = (0..NLED)
+        .map(|i| {
+            if LOGO.contains(&i) {
+                return l.logo;
+            }
+            match c.still {
+                Still::Solid => l.at(0.0),
+                Still::Wave => l.wave(t[i] - phase),
+                _ => l.at(t[i]),
+            }
+        })
+        .collect();
+    let rgb = hues
+        .iter()
+        .enumerate()
+        .map(|(i, &h)| {
+            let off = (!c.sides && i >= NKEYS && !LOGO.contains(&i)) || (!c.logo && LOGO.contains(&i));
+            if off {
+                [0.0; 3]
+            } else {
+                lin(h, v)
+            }
+        })
+        .collect();
+    (hues, rgb)
+}
+
+// Link pacing. Over the 2.4G dongle a report takes ~8-10 ms in a good USB port and ~25 ms in a bad one
+// (both measured 2026-11-29); the dongle drops reports sent before the last one's reply, so the host
+// can't send faster than the echoes come back.
+const STOCK_HOLD: Duration = Duration::from_secs(10);
+const FRAME_MS: f64 = 60.0; // a slow link sends only as many reports per frame as fit in this
+const MIN_STEP: u32 = 4; // a chunk whose LEDs all moved less than this (0-255) isn't worth a report
 
 const BRI_TAB: [u32; 10] = [0, 21, 42, 63, 84, 105, 126, 147, 168, 192]; // firmware: out = gamma[v] * BRI_TAB[level] >> 8
 
@@ -295,37 +797,6 @@ fn to_bytes(frame: &[Rgb], fw_gamma: bool, bright: u8, level: f64) -> Vec<u8> {
     out
 }
 
-// ── looks ────────────────────────────────────────────────────────────────────
-/// Per-LED (hue, sat). Still: source → tertiary left to right. Music: source at the bottom row,
-/// tertiary at the top, so a rising bar changes colour as it climbs. Side bars take the colour of
-/// the keys beside them, the logo the secondary.
-fn wall_hues(p: &Palette, pos: &[(f64, usize)], music: bool) -> Vec<Hs> {
-    let mut v: Vec<Hs> =
-        pos.iter()
-            .map(|&(x, r)| {
-                if music {
-                    mix_hue(p.a, p.b, (NROWS - 1 - r) as f64 / (NROWS - 1) as f64)
-                } else {
-                    mix_hue(p.a, p.b, x)
-                }
-            })
-            .collect();
-    v.extend(SIDE_L.map(|_| p.a));
-    v.extend(SIDE_R.map(|_| p.b));
-    v.extend(LOGO.map(|_| p.side));
-    v
-}
-
-fn rainbow_hues(pos: &[(f64, usize)], secs: f64) -> Vec<Hs> {
-    let spin = (secs / RAINBOW_S).rem_euclid(1.0);
-    let h = |x: f64| Some(((x - spin).rem_euclid(1.0), 1.0));
-    let mut v: Vec<Hs> = pos.iter().map(|&(x, _)| h(x)).collect();
-    v.extend(SIDE_L.map(|_| h(0.0)));
-    v.extend(SIDE_R.map(|_| h(0.98)));
-    v.extend(LOGO.map(|_| h(0.5)));
-    v
-}
-
 // ── the keyboard ─────────────────────────────────────────────────────────────
 fn node() -> Option<String> {
     for e in fs::read_dir("/sys/class/hidraw").ok()?.flatten() {
@@ -356,9 +827,27 @@ impl From<std::io::Error> for Gone {
     }
 }
 
+/// Wait up to `ms` for `fd` to be readable. A signal (SIGUSR1 from `crush80 set`) doesn't cut the
+/// wait short: taken as "no reply", it used to drop the board on every settings change.
 fn poll_in(fd: i32, ms: i32) -> bool {
-    let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-    unsafe { libc::poll(&mut p, 1, ms) > 0 && p.revents & libc::POLLIN != 0 }
+    let end = Instant::now() + Duration::from_millis(ms.max(0) as u64);
+    loop {
+        let left = end.saturating_duration_since(Instant::now()).as_millis() as i32;
+        let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        let r = unsafe { libc::poll(&mut p, 1, left) };
+        if r > 0 {
+            return p.revents & libc::POLLIN != 0;
+        }
+        if r == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return false;
+        }
+    }
+}
+
+/// Wait up to `ms` for any of `fds` (just sleeps when there are none).
+fn poll_any(fds: &[i32], ms: i32) -> bool {
+    let mut p: Vec<libc::pollfd> = fds.iter().map(|&fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }).collect();
+    unsafe { libc::poll(p.as_mut_ptr(), p.len() as libc::nfds_t, ms) > 0 }
 }
 
 struct Board {
@@ -369,7 +858,10 @@ struct Board {
     gamma: bool,     // v3.2+: the firmware does gamma itself
     bright: u8,      // the board's lighting level 0-9 (scales everything we send); pinned at 9 while we run
     user_level: u8,  // the level it had before, put back on exit and around flash saves
-    stock_due: bool, // stock effect's colour to check against the wallpaper
+    stock_due: bool, // stock effect's colour to check against the main colour
+    sent: u32,       // reports sent and time spent on them, for status
+    spent: Duration,
+    report_ms: f64, // running average of one report's round trip: ~2 ms on the cable, ~25 ms over the 2.4G dongle
 }
 
 impl Board {
@@ -378,8 +870,19 @@ impl Board {
     /// level when nothing else is known.
     fn open(path: &str, known: Option<u8>) -> Result<Board, Gone> {
         let f = OpenOptions::new().read(true).write(true).open(path)?;
-        let mut b =
-            Board { f, last: None, direct: false, mask: 0, gamma: false, bright: 9, user_level: 9, stock_due: true };
+        let mut b = Board {
+            f,
+            last: None,
+            direct: false,
+            mask: 0,
+            gamma: false,
+            bright: 9,
+            user_level: 9,
+            stock_due: true,
+            sent: 0,
+            spent: Duration::ZERO,
+            report_ms: 2.0,
+        };
         let r = b.raw(&[0x07, 0x7F, 0xFD])?;
         b.direct = &r[4..8] == b"RGB\x03";
         if b.direct {
@@ -392,18 +895,27 @@ impl Board {
         Ok(b)
     }
 
+    /// One report and its reply (timed, for the status line and the slow-link budget).
     fn raw(&mut self, p: &[u8]) -> Result<[u8; 32], Gone> {
+        self.raw_wait(p, 500)
+    }
+
+    fn raw_wait(&mut self, p: &[u8], ms: i32) -> Result<[u8; 32], Gone> {
+        let at = Instant::now();
         let mut buf = [0u8; 33]; // report id 0 + 32 bytes
         buf[1..1 + p.len()].copy_from_slice(p);
         self.f.write_all(&buf)?;
-        if !poll_in(self.f.as_raw_fd(), 500) {
+        if !poll_in(self.f.as_raw_fd(), ms) {
             return Err(Gone::Board("no reply".into()));
         }
         let mut r = [0u8; 32];
-        let n = self.f.read(&mut r)?;
-        if n == 0 {
+        if self.f.read(&mut r)? == 0 {
             return Err(Gone::Board("closed".into()));
         }
+        let el = at.elapsed();
+        self.sent += 1;
+        self.spent += el;
+        self.report_ms += (el.as_secs_f64() * 1000.0 - self.report_ms) * 0.1;
         Ok(r)
     }
 
@@ -438,30 +950,63 @@ impl Board {
         Ok(())
     }
 
-    /// Send the 9-LED chunks that changed.
-    fn frame(&mut self, data: Vec<u8>) -> Result<(), Gone> {
+    /// Which 9-LED chunks to send, in order: those that changed, the keys first (biggest change
+    /// first), then the side bars and logo. On a slow link only as many as fit in FRAME_MS;
+    /// the rest keep their old colours and move up next time. Changes too small to see aren't sent.
+    /// After a (re)connect everything goes.
+    fn pick(&self, data: &[u8]) -> Vec<(usize, usize)> {
+        let Some(last) = self.last.as_ref() else {
+            return (0..NLED).step_by(9).map(|f| (f, 9.min(NLED - f))).collect();
+        };
+        // per chunk: how much its key LEDs and its edge LEDs (side bars + logo) changed
+        let change = |from: usize, to: usize| -> (u32, u32) {
+            let r = from * 3..to.max(from) * 3;
+            data[r.clone()].iter().zip(&last[r]).fold((0, 0), |(s, m), (&a, &b)| {
+                let d = a.abs_diff(b) as u32;
+                (s + d, m.max(d))
+            })
+        };
+        let (mut keys, mut edges) = (Vec::new(), Vec::new());
         for first in (0..NLED).step_by(9) {
             let n = 9.min(NLED - first);
-            let chunk = &data[first * 3..(first + n) * 3];
-            if let Some(last) = &self.last {
-                if &last[first * 3..(first + n) * 3] == chunk {
-                    continue;
-                }
-            }
-            let mut p = vec![0x07, 0x7F, first as u8, n as u8];
-            p.extend_from_slice(chunk);
-            if let Err(e) = self.x(&p) {
-                self.last = None; // half-sent: resend everything next time
-                return Err(e);
+            let (ks, km) = change(first, (first + n).min(NKEYS));
+            let (es, em) = change(first.max(NKEYS), first + n);
+            // anything going fully dark always goes, however small the step
+            let dark = data[first * 3..(first + n) * 3].iter().all(|&c| c == 0)
+                && last[first * 3..(first + n) * 3].iter().any(|&c| c != 0);
+            if km >= MIN_STEP || (dark && first < NKEYS) {
+                keys.push((ks + es, first, n));
+            } else if em >= MIN_STEP || dark {
+                edges.push((es, first, n));
             }
         }
-        self.last = Some(data);
+        keys.sort_by_key(|c| std::cmp::Reverse(c.0));
+        edges.sort_by_key(|c| std::cmp::Reverse(c.0));
+        keys.extend(edges); // the edges right after the keys: they only wait when a frame doesn't fit
+        keys.truncate(((FRAME_MS / self.report_ms) as usize).max(2));
+        keys.into_iter().map(|(_, f, n)| (f, n)).collect()
+    }
+
+    /// Send a frame: the chunks `pick` chooses, each waiting for its echo.
+    fn frame(&mut self, data: &[u8]) -> Result<(), Gone> {
+        let todo = self.pick(data);
+        let mut last = self.last.take().unwrap_or_else(|| vec![0; NLED * 3]);
+        for (first, n) in todo {
+            let r = first * 3..(first + n) * 3;
+            let mut p = vec![0x07, 0x7F, first as u8, n as u8];
+            p.extend_from_slice(&data[r.clone()]);
+            self.x(&p)?; // on error `last` stays None: everything goes again after the reconnect
+            last[r.clone()].copy_from_slice(&data[r]);
+        }
+        self.last = Some(last);
         Ok(())
     }
 
-    /// Keep the stock effect on static + the wallpaper hue, saved only when it changes (flash).
-    fn stock_colour(&mut self, p: &Palette) -> Result<(), Gone> {
-        let (hue, sat) = match p.a {
+    /// Keep the stock effect on static + the main colour, saved only when it changes (flash; the daemon
+    /// waits until a new colour has held for STOCK_HOLD, so flicking through colours doesn't write
+    /// flash, and stall the link, on every step).
+    fn stock_colour(&mut self, main: Hs) -> Result<(), Gone> {
+        let (hue, sat) = match main {
             None => (0u8, 0u8),
             Some((h, s)) => (((h * 255.0 - 2.0).round() as i64).rem_euclid(256) as u8, (s * 255.0).round() as u8),
         };
@@ -472,75 +1017,186 @@ impl Board {
             self.x(&[0x07, 3, 4, hue, sat])?;
             // the save stores the whole lighting state: keep the user's own level in it, not our 9
             self.x(&[0x07, 3, 1, self.user_level])?;
-            self.x(&[0x09, 3])?;
+            self.raw_wait(&[0x09, 3], 3000)?; // a flash write: the reply can take a while
             self.x(&[0x07, 3, 1, 9])?;
         }
         Ok(())
     }
 }
 
-// ── settings ─────────────────────────────────────────────────────────────────
-#[derive(Clone, Copy, PartialEq)]
-enum Lights {
-    Still,
-    Music,
-    Off,
+// ── keys you press ───────────────────────────────────────────────────────────
+/// Key presses from the keyboard's own input devices (/dev/input/event*, read-only, non-blocking).
+struct Keys {
+    devs: Vec<File>,
+    next_scan: Instant,
+    problem: Option<String>,
+    leds: HashMap<u16, Vec<usize>>, // key code -> its LEDs
+    heat: [f64; NKEYS],             // glow per key LED, 0..1
+    ripples: Vec<(f64, f64, Instant)>, // centre (x in key units, row), when
+    last_press: Instant,
+    t: Instant,
 }
 
-impl Lights {
-    fn name(self) -> &'static str {
-        match self {
-            Lights::Still => "still",
-            Lights::Music => "music",
-            Lights::Off => "off",
+const RIPPLE_SPEED: f64 = 14.0; // key units per second
+const RIPPLE_WIDTH: f64 = 0.9;
+
+impl Keys {
+    fn new() -> Keys {
+        let mut leds: HashMap<u16, Vec<usize>> = HashMap::new();
+        for (i, &c) in LED_KEYS.iter().enumerate() {
+            if c != 0 {
+                leds.entry(c).or_default().push(i);
+            }
+        }
+        for (c, i) in MEDIA_KEYS {
+            leds.entry(c).or_default().push(i);
+        }
+        let now = Instant::now();
+        Keys {
+            devs: Vec::new(),
+            next_scan: now,
+            problem: None,
+            leds,
+            heat: [0.0; NKEYS],
+            ripples: Vec::new(),
+            last_press: now,
+            t: now,
+        }
+    }
+
+    fn fds(&self) -> Vec<i32> {
+        self.devs.iter().map(|f| f.as_raw_fd()).collect()
+    }
+
+    fn close(&mut self) {
+        self.devs.clear();
+        self.problem = None;
+    }
+
+    fn scan(&mut self) {
+        self.next_scan = Instant::now() + Duration::from_secs(5);
+        let Ok(dir) = fs::read_dir("/sys/class/input") else { return };
+        let mut denied = false;
+        for e in dir.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if !name.starts_with("event") {
+                continue;
+            }
+            let Ok(dev) = fs::canonicalize(e.path().join("device")) else { continue };
+            let devs = dev.to_string_lossy().to_uppercase();
+            if !IDS.iter().any(|i| devs.contains(i)) {
+                continue;
+            }
+            match OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(format!("/dev/input/{name}")) {
+                Ok(f) => self.devs.push(f),
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => denied = true,
+                Err(_) => {}
+            }
+        }
+        self.problem = match (self.devs.is_empty(), denied) {
+            (true, true) => Some("key presses: no access (install host/61-crush80-keys.rules)".into()),
+            (true, false) => Some("key presses: keyboard input not found".into()),
+            _ => None,
+        };
+    }
+
+    /// Read what's waiting; true if a key went down.
+    fn poll(&mut self, pos: &[(f64, usize)]) -> bool {
+        if self.devs.is_empty() && Instant::now() >= self.next_scan {
+            self.scan();
+        }
+        let mut pressed = false;
+        let mut dead = Vec::new();
+        let mut buf = [0u8; 24 * 64];
+        for (di, f) in self.devs.iter_mut().enumerate() {
+            loop {
+                match f.read(&mut buf) {
+                    Ok(0) => {
+                        dead.push(di);
+                        break;
+                    }
+                    Ok(n) => {
+                        for ev in buf[..n].chunks_exact(24) {
+                            let ty = u16::from_ne_bytes([ev[16], ev[17]]);
+                            let code = u16::from_ne_bytes([ev[18], ev[19]]);
+                            let val = i32::from_ne_bytes([ev[20], ev[21], ev[22], ev[23]]);
+                            if ty == 1 && val == 1 {
+                                pressed = true;
+                                self.last_press = Instant::now();
+                                if let Some(ls) = self.leds.get(&code) {
+                                    let (mut x, mut r) = (0.0, 0.0);
+                                    for &i in ls {
+                                        self.heat[i] = 1.0;
+                                        x += pos[i].0 * WIDTH;
+                                        r += pos[i].1 as f64;
+                                    }
+                                    let n = ls.len() as f64;
+                                    self.ripples.push((x / n, r / n, Instant::now()));
+                                }
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        dead.push(di);
+                        break;
+                    }
+                }
+            }
+        }
+        for di in dead.into_iter().rev() {
+            self.devs.remove(di);
+        }
+        pressed
+    }
+
+    /// Fade the glow; true while anything still shows.
+    fn step(&mut self, fade: f64) -> bool {
+        let now = Instant::now();
+        let dt = now.duration_since(self.t).as_secs_f64().min(0.2);
+        self.t = now;
+        let k = (-dt * 3.0 / fade).exp(); // ~5 % left after `fade` seconds
+        for h in self.heat.iter_mut() {
+            *h = if *h * k < 0.01 { 0.0 } else { *h * k };
+        }
+        let life = Self::ripple_life(fade);
+        self.ripples.retain(|r| now.duration_since(r.2).as_secs_f64() < life);
+        if self.ripples.len() > 16 {
+            let extra = self.ripples.len() - 16;
+            self.ripples.drain(..extra);
+        }
+        self.heat.iter().any(|&h| h > 0.0) || !self.ripples.is_empty()
+    }
+
+    fn ripple_life(fade: f64) -> f64 {
+        fade.max(0.3) * 1.5
+    }
+
+    /// Lay the presses over a frame.
+    fn paint(&self, frame: &mut [Rgb], pos: &[(f64, usize)], kind: Typing, colour: Rgb, fade: f64) {
+        let now = Instant::now();
+        let life = Self::ripple_life(fade);
+        for i in 0..NKEYS {
+            let mut h = self.heat[i];
+            if kind == Typing::Ripple {
+                let (x, r) = (pos[i].0 * WIDTH, pos[i].1 as f64);
+                for &(cx, cr, at) in &self.ripples {
+                    let age = now.duration_since(at).as_secs_f64();
+                    let d = ((x - cx).powi(2) + (r - cr).powi(2)).sqrt();
+                    let ring = (-((d - age * RIPPLE_SPEED) / RIPPLE_WIDTH).powi(2)).exp();
+                    h = h.max(ring * (1.0 - age / life).max(0.0).powi(2));
+                }
+            }
+            if h > 0.0 {
+                frame[i] = mix_rgb(frame[i], colour, h.min(1.0));
+            }
         }
     }
 }
 
-struct Flags {
-    lights: Lights,
-    rgb: bool,
-    level: f64, // master brightness 0..1 (kbdBrightness, percent)
-}
-
-fn read_flags(p: &Paths) -> Flags {
-    let v: serde_json::Value = fs::read_to_string(&p.flags)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or(serde_json::Value::Null);
-    let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
-    let lights = match s("kbdLights").as_str() {
-        "still" | "wall" => Lights::Still,
-        "off" => Lights::Off,
-        _ => Lights::Music,
-    };
-    let level = v.get("kbdBrightness").and_then(|x| x.as_f64()).unwrap_or(100.0).clamp(5.0, 100.0) / 100.0;
-    Flags { lights, rgb: s("kbdColors") == "rgb", level }
-}
-
-fn write_flag(p: &Paths, key: &str, value: serde_json::Value) -> std::io::Result<()> {
-    let mut v: serde_json::Value = fs::read_to_string(&p.flags)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .filter(|v: &serde_json::Value| v.is_object())
-        .unwrap_or_else(|| serde_json::json!({}));
-    v[key] = value;
-    let mut out = Vec::new();
-    let fmt = serde_json::ser::PrettyFormatter::with_indent(b"    ");
-    let mut ser = serde_json::Serializer::with_formatter(&mut out, fmt);
-    serde::Serialize::serialize(&v, &mut ser).map_err(std::io::Error::other)?;
-    out.push(b'\n');
-    // in place, one write: the shell watches this file
-    OpenOptions::new().write(true).create(true).truncate(true).open(&p.flags)?.write_all(&out)
-}
-
-fn mtime(path: &str) -> Option<SystemTime> {
-    fs::metadata(path).and_then(|m| m.modified()).ok()
-}
-
 // ── music ────────────────────────────────────────────────────────────────────
-fn cava_conf() -> String {
-    let input = std::env::var("CRUSH80_INPUT").unwrap_or_else(|_| "method = pipewire\nsource = auto".into());
+fn cava_conf(source: &str) -> String {
+    let input = std::env::var("CRUSH80_INPUT").unwrap_or_else(|_| format!("method = pipewire\nsource = {source}"));
     format!(
         "[general]\nframerate = 45\nbars = {BANDS}\nautosens = 1\n[input]\n{input}\n[output]\nmethod = raw\n\
          raw_target = /dev/stdout\ndata_format = ascii\nascii_max_range = 1000\nbar_delimiter = 59\n\
@@ -548,13 +1204,14 @@ fn cava_conf() -> String {
     )
 }
 
-/// Bars rise from the space row: bass in the middle of the board, treble out at both ends (as the
-/// shell's visualizer mirrors it). Unlit keys keep a faint glow, the side bars breathe with the bass
-/// and the logo flashes on kicks. After QUIET_S of quiet the board eases back to the still look.
+/// Bars rise from the space row (bass in the middle, treble out at both ends, or bass on the left).
+/// Unlit keys keep a faint glow, the side bars breathe with the bass and the logo flashes on kicks.
+/// After `music.quiet` seconds of quiet the board eases back to the still look.
 struct Music {
     child: Child,
     out: ChildStdout,
     buf: Vec<u8>,
+    made_for: (bool, String), // (layout left, source) it was started with
     lv: [f64; BANDS],         // eased bar heights, 0..1
     loudest: f64,             // the loudest band's recent peak
     cap: [f64; BANDS],        // falling peak markers, 0..1
@@ -575,14 +1232,12 @@ struct Music {
 // Tuned on the board with a camera, 2026-11-29. Levels are perceptual 0..1, times in seconds.
 //
 // The keys: a key is either part of a bar or background, never in between.
-const FLOOR: f64 = 0.15; // an unlit key: a faint glow (~2 % of full light), far below any bar key
 const BAR_MIN: f64 = 0.65; // the dimmest key that counts as part of a bar
 const LIT_FROM: f64 = 0.15; // how much of a key the bar must cover to light it
 const CAP_V: f64 = 0.8; // the falling peak marker
 const CAP_FALL: f64 = 0.55; // marker fall, in full heights per second
 const ATTACK_S: f64 = 0.035; // a bar jumps up this fast
 const DECAY_S: f64 = 0.16; // and sinks this fast
-const QUIET_S: f64 = 3.0; // this long without sound before the still look comes back (song breaks don't count)
 const FADE_S: f64 = 1.0; // the still look fading back in
                          //
                          // The signal: one gain for every band (from the loudest band's recent peak) plus a fixed treble lift,
@@ -598,10 +1253,8 @@ const CONTRAST: f64 = 0.7; // share of the frame's average across bands taken of
 const GATE: f64 = 0.15; // a bar starts rising only past this level, else the space row is always lit
                         //
                         // Sensitivity steering, a bit at a time, the further off the faster: the tallest bars should keep
-                        // reaching high up the board; when more than FILL_CEIL of the bottom three rows' keys are lit, or
-                        // the bars sit pinned at the top, it eases down instead.
-const TOP_LOW: f64 = 4.5; // rows (of 6) the tallest bars should keep reaching
-const TOP_HIGH: f64 = 5.8; // pinned at the top past this: ease down a little
+                        // reaching `music.reach` rows (4.5 by default); when more than FILL_CEIL of the bottom three rows'
+                        // keys are lit, or the bars sit pinned at the top, it eases down instead.
 const TOP_FALL_S: f64 = 1.0; // how long a tall hit counts
 const FILL_CEIL: f64 = 0.5; // bottom three rows more lit than this: too full
 const FILL_AVG_S: f64 = 0.5; // the fill is averaged over this long, so single hits don't steer it
@@ -611,8 +1264,8 @@ const GAIN_START: f64 = 0.5; // about where typical music settles: no flood on t
 const GAIN_RANGE: (f64, f64) = (0.25, 6.0);
 
 impl Music {
-    fn start(p: &Paths, pos: &[(f64, usize)]) -> std::io::Result<Music> {
-        fs::write(&p.cava_conf, cava_conf())?;
+    fn start(p: &Paths, pos: &[(f64, usize)], left: bool, source: &str) -> std::io::Result<Music> {
+        fs::write(&p.cava_conf, cava_conf(source))?;
         let mut cmd = Command::new("cava");
         cmd.args(["-p", &p.cava_conf]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
         unsafe {
@@ -623,20 +1276,21 @@ impl Music {
         }
         let mut child = cmd.spawn()?;
         let out = child.stdout.take().expect("piped stdout");
-        let band: Vec<usize> = pos.iter().map(|&(x, _)| band_of(x)).collect();
+        let band: Vec<usize> = pos.iter().map(|&(x, _)| band_of(x, left)).collect();
         let lower =
             (0..NKEYS).map(|i| (band[i], (NROWS - 1 - pos[i].1) as f64)).filter(|&(_, row)| row < 3.0).collect();
         Ok(Music {
             child,
             out,
             buf: Vec::new(),
+            made_for: (left, source.to_string()),
             lv: [0.0; BANDS],
             loudest: 0.3,
             cap: [0.0; BANDS],
             slow: [0.0; BANDS],
             gain: GAIN_START,
             fill: 0.0,
-            top: TOP_LOW,
+            top: 4.5,
             lower,
             mix: 0.0,
             kick: 0.0,
@@ -699,8 +1353,9 @@ impl Music {
         self.mix == 0.0
     }
 
-    /// Advance the levels; false once the board has eased fully back to the still look.
-    fn step(&mut self, bars: Option<[f64; BANDS]>) -> bool {
+    /// Advance the levels; None (no frame for half a second) counts as silence. False once the board
+    /// has eased fully back to the still look.
+    fn step(&mut self, bars: Option<[f64; BANDS]>, c: &Cfg) -> bool {
         let now = Instant::now();
         let dt = now.duration_since(self.t).as_secs_f64().min(0.2);
         self.t = now;
@@ -731,6 +1386,7 @@ impl Music {
             self.cap[i] = self.lv[i].max(self.cap[i] - CAP_FALL * dt);
         }
         // sensitivity steering
+        let (top_low, top_high) = (c.reach, (c.reach + 1.3).min(5.8).max(c.reach + 0.1));
         let lit = self.lower.iter().filter(|&&(b, row)| self.height(b) - row >= LIT_FROM).count();
         let now_fill = lit as f64 / self.lower.len() as f64;
         self.fill += (now_fill - self.fill) * ease(FILL_AVG_S);
@@ -738,9 +1394,9 @@ impl Music {
         self.top = if tallest > self.top { tallest } else { self.top + (tallest - self.top) * ease(TOP_FALL_S) };
         if self.fill > FILL_CEIL {
             self.gain *= (-STEER_DOWN * (self.fill - FILL_CEIL) * 2.0 * dt).exp();
-        } else if self.top < TOP_LOW {
-            self.gain *= (STEER_UP * (TOP_LOW - self.top) / NROWS as f64 * dt).exp();
-        } else if self.top > TOP_HIGH {
+        } else if self.top < top_low {
+            self.gain *= (STEER_UP * (top_low - self.top) / NROWS as f64 * dt).exp();
+        } else if self.top > top_high {
             self.gain *= (-0.3 * dt).exp();
         }
         self.gain = self.gain.clamp(GAIN_RANGE.0, GAIN_RANGE.1);
@@ -753,7 +1409,7 @@ impl Music {
         self.bass_avg += (self.bass - self.bass_avg) * ease(0.12);
         // a short break in a song keeps the music look; only real quiet brings the still look back, slowly
         let target =
-            if self.loud_at.is_some_and(|t| now.duration_since(t).as_secs_f64() < QUIET_S) { 1.0 } else { 0.0 };
+            if self.loud_at.is_some_and(|t| now.duration_since(t).as_secs_f64() < c.quiet) { 1.0 } else { 0.0 };
         self.mix += (target - self.mix) * ease(if target > 0.0 { 0.12 } else { FADE_S });
         if self.mix < 0.002 && target == 0.0 {
             self.mix = 0.0;
@@ -764,38 +1420,64 @@ impl Music {
         true
     }
 
-    /// hues: per-LED colours for the bars; still: the frame to blend with.
-    fn frame(&self, pos: &[(f64, usize)], hues: &[Hs], still: &[Rgb]) -> Vec<Rgb> {
+    /// hues: per-LED colours for the music look; still: the frame to blend with.
+    fn frame(&self, pos: &[(f64, usize)], hues: &[Hs], still: &[Rgb], c: &Cfg) -> Vec<Rgb> {
         let bar_v = 0.3 + 0.7 * self.bass;
         let logo_v = 0.25 + 0.75 * self.kick;
+        let glow = c.glow;
+        let energy = self.bass.max(self.lv.iter().sum::<f64>() / BANDS as f64 * 1.5).min(1.0);
         (0..NLED)
             .map(|i| {
                 let hs = hues[i];
                 let v = if i < NKEYS {
                     let b = self.band[i];
-                    let row = (NROWS - 1 - pos[i].1) as f64; // 0 = space row
-                    let h = self.height(b);
-                    let lit = (h - row).clamp(0.0, 1.0);
-                    let cap = Self::rows(self.cap[b]);
-                    // a key is either part of a bar or background, never in between
-                    let on = lit >= LIT_FROM;
-                    let mut v = if on { BAR_MIN + (1.0 - BAR_MIN) * lit } else { FLOOR };
-                    if on && h < row + 1.0 {
-                        v = 1.0; // the bar's tip: the brightest key
-                    } else if !on && cap > row && cap <= row + 1.0 && cap > h + 0.2 {
-                        v = v.max(CAP_V); // the falling peak marker, above the bar
+                    match c.style {
+                        Style::Pulse => glow + (1.0 - glow) * energy,
+                        Style::Columns => glow + (1.0 - glow) * self.lv[b],
+                        Style::Bars => {
+                            let row = (NROWS - 1 - pos[i].1) as f64; // 0 = space row
+                            let h = self.height(b);
+                            let lit = (h - row).clamp(0.0, 1.0);
+                            let cap = Self::rows(self.cap[b]);
+                            // a key is either part of a bar or background, never in between
+                            let on = lit >= LIT_FROM;
+                            let mut v = if on { BAR_MIN + (1.0 - BAR_MIN) * lit } else { glow };
+                            if on && h < row + 1.0 {
+                                v = 1.0; // the bar's tip: the brightest key
+                            } else if c.peaks && !on && cap > row && cap <= row + 1.0 && cap > h + 0.2 {
+                                v = v.max(CAP_V); // the falling peak marker, above the bar
+                            }
+                            v
+                        }
                     }
-                    v
                 } else if LOGO.contains(&i) {
-                    logo_v
-                } else {
+                    if c.logo {
+                        logo_v
+                    } else {
+                        0.0
+                    }
+                } else if c.sides {
                     bar_v
+                } else {
+                    0.0
                 };
-                let (m, w) = (lin(hs, v), still[i]);
-                [0, 1, 2].map(|k| w[k] + (m[k] - w[k]) * self.mix)
+                mix_rgb(still[i], lin(hs, v), self.mix)
             })
             .collect()
     }
+}
+
+/// Music colours: `rise` = bottom row the gradient's start, top row its end (sides at the ends, logo
+/// its own); `still` = whatever the still look shows right now.
+fn music_hues(c: &Cfg, l: &Look, pos: &[(f64, usize)], still_hues: &[Hs]) -> Vec<Hs> {
+    if !c.rise {
+        return still_hues.to_vec();
+    }
+    let mut v: Vec<Hs> = pos.iter().map(|&(_, r)| l.at((NROWS - 1 - r) as f64 / (NROWS - 1) as f64)).collect();
+    v.extend(SIDE_L.map(|_| l.at(0.0)));
+    v.extend(SIDE_R.map(|_| l.at(1.0)));
+    v.extend(LOGO.map(|_| l.logo));
+    v
 }
 
 // ── daemon ───────────────────────────────────────────────────────────────────
@@ -805,25 +1487,24 @@ fn daemon_pid(p: &Paths) -> Option<i32> {
     (comm.trim() == "crush80" && pid != std::process::id() as i32).then_some(pid)
 }
 
-/// Sleep up to `d`, waking early on a poke or a stop.
-fn nap(d: Duration) {
+/// Sleep up to `d`, waking early on a poke, a stop, or a key press.
+fn nap(d: Duration, fds: &[i32]) {
     let end = Instant::now() + d;
     while Instant::now() < end && !POKE.load(Ordering::SeqCst) && !QUIT.load(Ordering::SeqCst) {
-        std::thread::sleep((end - Instant::now()).min(Duration::from_millis(50)));
+        let ms = (end - Instant::now()).min(Duration::from_millis(50)).as_millis() as i32;
+        if poll_any(fds, ms.max(1)) {
+            return;
+        }
     }
-}
-
-/// The wallpaper looks, worked out once per palette.
-struct WallCache {
-    pal: Option<Palette>,
-    still: Vec<Rgb>,     // the still gradient
-    music_hues: Vec<Hs>, // bar colours: source at the bottom, tertiary at the top
 }
 
 fn daemon(p: &Paths) -> i32 {
     if daemon_pid(p).is_some() {
         eprintln!("crush80: daemon already running");
         return 0;
+    }
+    if let Err(e) = ensure_config(p) {
+        eprintln!("crush80: can't write {}: {e}", p.config);
     }
     if fs::write(&p.pidfile, std::process::id().to_string()).is_err() {
         eprintln!("crush80: can't write {}", p.pidfile);
@@ -838,12 +1519,17 @@ fn daemon(p: &Paths) -> i32 {
     let t0 = Instant::now();
     let mut board: Option<Board> = None;
     let mut music: Option<Music> = None;
-    let mut flags = read_flags(p);
-    let mut pal = palette(p);
+    let mut keys = Keys::new();
+    let mut cfg = read_cfg(p);
+    let mut lk = look(&cfg);
+    let mut ts = led_t(&pos, &cfg.direction);
     let mut seen: Option<(Option<SystemTime>, Option<SystemTime>)> = None;
-    let mut wall = WallCache { pal: None, still: vec![], music_hues: vec![] };
     let (mut next_try, mut next_check, mut next_stat) = (t0, t0, t0);
     let (mut frames, mut fps, mut fps_at) = (0u32, 0.0f64, t0);
+    let (mut per_sec, mut per_report) = (0.0f64, 0.0f64);
+    let mut stock_at = t0; // when the stock colour may next be saved
+    let mut dim = 1.0f64; // idle fade, 0..1
+    let mut dim_t = t0;
     let mut state = String::new();
     // the user's own lighting level: survives reconnects (memory) and restarts (file)
     let mut user_level: Option<u8> = fs::read_to_string(&p.level).ok().and_then(|s| s.trim().parse().ok());
@@ -858,35 +1544,50 @@ fn daemon(p: &Paths) -> i32 {
         let now = Instant::now();
         let poked = POKE.load(Ordering::SeqCst);
         if poked || now >= next_stat {
-            // settings / wallpaper changed?
+            // settings / theme file changed?
             next_stat = now + Duration::from_secs(1);
-            let m = (mtime(&p.flags), mtime(&p.colors));
+            let m = (mtime(&p.config), mtime(&cfg.theme_file));
             if poked || seen != Some(m) {
-                let new_pal = palette(p);
-                if let Some(b) = board.as_mut() {
-                    if seen.is_some() && new_pal != pal {
+                POKE.store(false, Ordering::SeqCst);
+                let new_cfg = read_cfg(p);
+                for e in new_cfg.problems.iter().filter(|e| !cfg.problems.contains(e) || seen.is_none()) {
+                    eprintln!("crush80: {} (using the default)", e);
+                }
+                if new_cfg.direction != cfg.direction {
+                    ts = led_t(&pos, &new_cfg.direction);
+                }
+                cfg = new_cfg;
+                let new_look = look(&cfg);
+                if new_look.at(0.0) != lk.at(0.0) {
+                    if let Some(b) = board.as_mut() {
                         b.stock_due = true;
                     }
+                    stock_at = now + STOCK_HOLD;
                 }
-                POKE.store(false, Ordering::SeqCst);
-                seen = Some(m);
-                flags = read_flags(p);
-                pal = new_pal;
+                lk = new_look;
+                seen = Some((mtime(&p.config), mtime(&cfg.theme_file)));
             }
         }
-        if wall.pal.as_ref() != Some(&pal) {
-            wall.still = wall_hues(&pal, &pos, false).iter().map(|&h| lin(h, 1.0)).collect();
-            wall.music_hues = wall_hues(&pal, &pos, true);
-            wall.pal = Some(pal.clone());
-        }
 
-        let want_music = flags.lights == Lights::Music;
+        // the keyboard's key presses, only while something uses them
+        let want_keys = cfg.typing != Typing::Off || cfg.idle_s > 0.0;
+        if want_keys {
+            keys.poll(&pos);
+        } else if !keys.devs.is_empty() || keys.problem.is_some() {
+            keys.close();
+        }
+        let key_fds = keys.fds();
+
+        let want_music = cfg.lights == Lights::Music;
+        if music.as_ref().is_some_and(|m| m.made_for != (cfg.layout_left, cfg.source.clone())) {
+            music.take().unwrap().stop(); // layout or source changed: start over
+        }
         if want_music && music.is_none() {
-            match Music::start(p, &pos) {
+            match Music::start(p, &pos, cfg.layout_left, &cfg.source) {
                 Ok(m) => music = Some(m),
                 Err(e) => {
                     status(format!("cava won't start: {e}"));
-                    nap(Duration::from_secs(5));
+                    nap(Duration::from_secs(5), &[]);
                     continue;
                 }
             }
@@ -905,7 +1606,7 @@ fn daemon(p: &Paths) -> i32 {
                             music.take().unwrap().stop();
                         }
                     }
-                    None => nap(Duration::from_millis(500)),
+                    None => nap(Duration::from_millis(500), &[]),
                 }
                 continue;
             }
@@ -936,7 +1637,7 @@ fn daemon(p: &Paths) -> i32 {
         }
 
         let res: Result<(), Gone> = (|| {
-            if flags.lights == Lights::Off {
+            if cfg.lights == Lights::Off {
                 if b.mask != 0 {
                     b.set_mask(0)?;
                     let level = b.user_level;
@@ -945,11 +1646,11 @@ fn daemon(p: &Paths) -> i32 {
                 }
                 b.last = None; // turning back on resends everything
                 status("off: keyboard's own effect".into());
-                nap(Duration::from_millis(500));
+                nap(Duration::from_millis(500), &[]);
                 return Ok(());
             }
-            if b.stock_due {
-                b.stock_colour(&pal)?;
+            if b.stock_due && now >= stock_at {
+                b.stock_colour(lk.at(0.0))?;
                 b.stock_due = false;
             }
             if now >= next_check {
@@ -973,56 +1674,85 @@ fn daemon(p: &Paths) -> i32 {
                 } else {
                     None // no frame for half a second: treat as silence
                 };
-                playing = m.step(bars);
+                playing = m.step(bars, &cfg);
             }
-            let rainbow: Option<(Vec<Hs>, Vec<Rgb>)> = flags.rgb.then(|| {
-                let h = rainbow_hues(&pos, now.duration_since(t0).as_secs_f64());
-                let s = h.iter().map(|&x| lin(x, 1.0)).collect();
-                (h, s)
-            });
-            let (bar_hues, still): (&[Hs], &[Rgb]) = match &rainbow {
-                Some((h, s)) => (h, s),
-                None => (&wall.music_hues, &wall.still),
+            let secs = now.duration_since(t0).as_secs_f64();
+            let (still_hues, still) = still_frame(&cfg, &lk, &ts, secs);
+            let mut frame = match (&music, playing) {
+                (Some(m), true) => m.frame(&pos, &music_hues(&cfg, &lk, &pos, &still_hues), &still, &cfg),
+                _ => still,
             };
-            let data = match (&music, playing) {
-                (Some(m), true) => to_bytes(&m.frame(&pos, bar_hues, still), b.gamma, b.bright, flags.level),
-                _ => to_bytes(still, b.gamma, b.bright, flags.level),
-            };
+            let typing_on = cfg.typing != Typing::Off && keys.step(cfg.typing_fade);
+            if typing_on {
+                let colour = match cfg.typing_color.as_str() {
+                    "from" => lin(lk.at(0.0), 1.0),
+                    "to" => lin(lk.at(1.0), 1.0),
+                    "white" => lin(None, 1.0),
+                    hex => lin(led_hue(hex, 1.0), 1.0),
+                };
+                keys.paint(&mut frame, &pos, cfg.typing, colour, cfg.typing_fade);
+            }
+            // idle: fade out after `idle` minutes without a key press (never while music plays)
+            let idle_now = cfg.idle_s > 0.0
+                && keys.problem.is_none()
+                && !playing
+                && now.duration_since(keys.last_press).as_secs_f64() > cfg.idle_s;
+            let dt = now.duration_since(dim_t).as_secs_f64().min(0.2);
+            dim_t = now;
+            let target = if idle_now { 0.0 } else { 1.0 };
+            dim += (target - dim) * (1.0 - (-dt / if idle_now { 0.8 } else { 0.08 }).exp());
+            if (dim - target).abs() < 0.003 {
+                dim = target;
+            }
+            let data = to_bytes(&frame, b.gamma, b.bright, cfg.level * dim);
             if b.last.as_ref() != Some(&data) {
-                b.frame(data)?;
+                b.frame(&data)?;
             }
+            // a slow link sends a frame in parts: no resting until all of it is on the board
+            let behind = b.last.as_ref() != Some(&data);
             if b.mask != 3 {
                 b.set_mask(3)?;
             }
 
-            let look = format!(
-                "{}, brightness {}%",
-                if flags.rgb { "rgb".to_string() } else { format!("wallpaper {}", pal.hex) },
-                (flags.level * 100.0).round()
-            );
+            let mut look_s = format!("{}, {}, brightness {}%", lk.label, still_name(cfg.still), (cfg.level * 100.0).round());
+            if dim < 1.0 {
+                look_s.push_str(if idle_now { ", idle" } else { ", waking" });
+            }
+            for pr in lk.problem.iter().chain(keys.problem.iter()).chain(cfg.problems.iter()) {
+                look_s.push_str(&format!(" [{pr}]"));
+            }
+            let animated = matches!(cfg.still, Still::Wave | Still::Breathe) || dim != target;
             if playing {
                 frames += 1;
                 let el = now.duration_since(fps_at).as_secs_f64();
                 if el >= 2.0 {
                     fps = frames as f64 / el;
+                    per_sec = b.sent as f64 / el;
+                    per_report = b.spent.as_secs_f64() * 1000.0 / b.sent.max(1) as f64;
+                    (b.sent, b.spent) = (0, Duration::ZERO);
                     frames = 0;
                     fps_at = now;
                 }
                 let (g, f, t) = music.as_ref().map(|m| (m.gain, m.fill, m.top)).unwrap_or((1.0, 0.0, 0.0));
                 status(format!(
-                    "music, {look}: playing at {fps:.0} fps, gain {g:.2}, tallest bars {t:.1}/6 rows, lower rows {:.0}% lit",
+                    "music, {look_s}: playing; {fps:.0} frames/s, {per_sec:.0} reports/s at {per_report:.0} ms (the whole board {:.1}×/s); gain {g:.2}, tallest bars {t:.1}/6 rows, lower rows {:.0}% lit",
+                    per_sec / 13.0,
                     f * 100.0
                 ));
             } else {
                 frames = 0;
                 fps_at = now;
-                status(format!("{}, {look}", if music.is_some() { "music (quiet)" } else { "still" }));
-                let pace = Duration::from_secs_f64(1.0 / RAINBOW_FPS).saturating_sub(now.elapsed());
+                (b.sent, b.spent) = (0, Duration::ZERO);
+                status(format!("{}, {look_s}", if music.is_some() { "music (quiet)" } else { "still" }));
+                let since = now.elapsed();
+                let at = |fps: f64| Duration::from_secs_f64(1.0 / fps).saturating_sub(since);
                 match &music {
-                    None if flags.rgb => nap(pace),
-                    None => nap(Duration::from_secs(1)), // static: wake on a poke or once a second
-                    Some(m) if flags.rgb && m.settled() => nap(pace),
-                    _ => {}
+                    _ if behind => {}
+                    _ if typing_on => nap(at(TYPING_FPS), &key_fds),
+                    None if animated => nap(at(ANIM_FPS), &key_fds),
+                    None => nap(Duration::from_secs(1), &key_fds), // static: wake on a poke, a key or once a second
+                    Some(m) if animated && m.settled() => nap(at(ANIM_FPS), &key_fds),
+                    _ => {} // cava's frames pace the loop
                 }
             }
             Ok(())
@@ -1034,7 +1764,7 @@ fn daemon(p: &Paths) -> i32 {
                 if let Some(m) = music.take() {
                     m.stop();
                 }
-                nap(Duration::from_secs(1));
+                nap(Duration::from_secs(1), &[]);
             }
             Err(Gone::Board(why)) => {
                 eprintln!("crush80: keyboard gone ({why})");
@@ -1048,7 +1778,7 @@ fn daemon(p: &Paths) -> i32 {
         m.stop();
     }
     if let Some(mut b) = board.take() {
-        let _ = b.set_mask(0); // hand the board back to its own (wallpaper-hued) effect
+        let _ = b.set_mask(0); // hand the board back to its own (main-coloured) effect
         let level = b.user_level;
         let _ = b.x(&[0x07, 3, 1, level]); // and its own brightness
     }
@@ -1057,27 +1787,62 @@ fn daemon(p: &Paths) -> i32 {
     0
 }
 
+fn still_name(s: Still) -> &'static str {
+    match s {
+        Still::Gradient => "gradient",
+        Still::Solid => "solid",
+        Still::Wave => "wave",
+        Still::Breathe => "breathe",
+    }
+}
+
 fn main() {
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL); // `crush80 config | head` just stops
+    }
     let args: Vec<String> = std::env::args().collect();
     let p = paths();
     let cmd = args.get(1).map(String::as_str).unwrap_or("");
     let arg = args.get(2).map(String::as_str).unwrap_or("");
-    let code = match (cmd, arg) {
-        ("daemon", _) => daemon(&p),
-        ("lights", "still" | "music" | "off") => poke(&p, Some(("kbdLights", arg.into()))),
-        ("colors", "wall" | "rgb") => poke(&p, Some(("kbdColors", arg.into()))),
-        ("brightness", _) if arg.parse::<u32>().is_ok_and(|n| (5..=100).contains(&n)) => {
-            poke(&p, Some(("kbdBrightness", arg.parse::<u32>().unwrap().into())))
+    let rest = if args.len() > 3 { args[3..].join(" ") } else { String::new() };
+    let code = match cmd {
+        "daemon" => daemon(&p),
+        "lights" => set(&p, "lights", arg),
+        "colors" | "colours" => set(&p, "colors", arg),
+        "brightness" => set(&p, "brightness", arg),
+        "set" => set(&p, arg, &rest),
+        "toggle" => {
+            let to = if read_cfg(&p).lights == Lights::Music { "still" } else { "music" };
+            let r = set(&p, "lights", to);
+            if r == 0 {
+                println!("lights {to}");
+            }
+            r
         }
-        ("wall", _) => poke(&p, None),
-        ("status", _) => {
-            let f = read_flags(&p);
-            println!(
-                "settings: lights {}, colors {}, brightness {:.0}%",
-                f.lights.name(),
-                if f.rgb { "rgb" } else { "wall" },
-                f.level * 100.0
-            );
+        "get" => match spec(arg) {
+            Some(sp) => {
+                println!("{}", read_map(&p).get(arg).cloned().unwrap_or_else(|| sp.default.to_string()));
+                0
+            }
+            None => {
+                eprintln!("crush80: no setting {arg:?} (crush80 config lists them)");
+                2
+            }
+        },
+        "config" => {
+            let map = read_map(&p);
+            for sp in SPECS {
+                let v = map.get(sp.key).cloned().unwrap_or_else(|| sp.default.to_string());
+                println!("{:<14} {:<26} {}", sp.key, v, takes(sp));
+            }
+            println!("\n{}", p.config);
+            0
+        }
+        "wall" => {
+            poke(&p);
+            0
+        }
+        "status" => {
             match daemon_pid(&p) {
                 Some(_) => println!(
                     "daemon: {}",
@@ -1085,9 +1850,10 @@ fn main() {
                 ),
                 None => println!("daemon: not running (systemctl --user start crush80)"),
             }
+            println!("settings: {}", p.config);
             0
         }
-        ("" | "-h" | "--help" | "help", _) => {
+        "" | "-h" | "--help" | "help" => {
             println!("{USAGE}");
             0
         }
@@ -1099,21 +1865,35 @@ fn main() {
     std::process::exit(code);
 }
 
-/// Save a setting (if any) and tell the daemon to look again.
-fn poke(p: &Paths, set: Option<(&str, serde_json::Value)>) -> i32 {
-    let saved = set.is_some();
-    if let Some((k, v)) = set {
-        if let Err(e) = write_flag(p, k, v) {
-            eprintln!("crush80: can't write {}: {e}", p.flags);
-            return 1;
-        }
+/// Check and save one setting, then tell the daemon to look again.
+fn set(p: &Paths, key: &str, value: &str) -> i32 {
+    let value = value.trim();
+    let Some(sp) = spec(key) else {
+        eprintln!("crush80: no setting {key:?} (crush80 config lists them)");
+        return 2;
+    };
+    if let Err(e) = check(sp, value) {
+        eprintln!("crush80: {e}");
+        return 2;
     }
-    match daemon_pid(p) {
-        Some(pid) => unsafe {
-            libc::kill(pid, libc::SIGUSR1);
-        },
-        None if saved => eprintln!("crush80: saved; the daemon isn't running (systemctl --user start crush80)"),
-        None => {}
+    if let Err(e) = write_key(p, key, value) {
+        eprintln!("crush80: can't write {}: {e}", p.config);
+        return 1;
+    }
+    if !poke(p) {
+        eprintln!("crush80: saved; the daemon isn't running (systemctl --user start crush80)");
     }
     0
+}
+
+fn poke(p: &Paths) -> bool {
+    match daemon_pid(p) {
+        Some(pid) => {
+            unsafe {
+                libc::kill(pid, libc::SIGUSR1);
+            }
+            true
+        }
+        None => false,
+    }
 }
