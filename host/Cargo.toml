@@ -6,6 +6,7 @@ description = "Per-key lights for the Wobkey Crush80: theme colours, effects, mu
 
 [dependencies]
 libc = "0.2"
+ratatui = "0.29"
 serde_json = { version = "1", features = ["preserve_order"] }
 
 [profile.release]

@@ -40,8 +40,10 @@ colour; with music on it plays whatever sound is on (bars, columns or a whole-bo
 when it stops. Optional typing effects (glow, ripple) and an idle fade read the keyboard's key presses. It is
 the only program that talks to the board while it runs, so stop it before flashing or running `per_key.py`.
 ```
-host/install.sh                    # build, install ~/.local/bin/crush80, run it as a systemd user service
+host/install.sh                    # build, install ~/.local/bin/crush80 + a launcher entry, run it as a systemd user service
 host/install.sh --remove           # stop and remove it
+crush80                            # settings and a live picture of the board, in the terminal (also `crush80 tui`)
+crush80 window                     # the same in a new terminal window ($TERMINAL, else ghostty); the launcher entry runs this
 crush80 status                     # what it is doing; while music plays: frame rate, sensitivity, bar heights
 crush80 toggle                     # music on/off (bind it to a key)
 crush80 lights still|music|off
@@ -50,8 +52,8 @@ crush80 brightness 5-100
 crush80 set still wave             # any setting; `crush80 config` lists them all with what they take
 systemctl --user stop crush80      # before flashing; start it again afterwards
 ```
-Settings live in `~/.config/crush80/config` (written with comments on first run; edit by hand or with
-`crush80 set`, the daemon notices within a second). Typing effects and the idle fade need the optional
+Settings live in `~/.config/crush80/config` (written with comments on first run; edit them in `crush80`,
+by hand or with `crush80 set`, the daemon notices within a second). Typing effects and the idle fade need the optional
 `host/61-crush80-keys.rules` (lets your session read this keyboard's key presses; install.sh prints the
 command). While running it holds the board's lighting level at 9 and does brightness in the colours, then
 puts your level back when it stops. The music tuning values sit at the top of the music section in

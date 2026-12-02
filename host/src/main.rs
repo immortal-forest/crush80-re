@@ -20,6 +20,8 @@
 //! Typing effects and idle dimming read the keyboard's key presses (/dev/input), which needs
 //! host/61-crush80-keys.rules; without it they stay off and `crush80 status` says so.
 
+mod tui;
+
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -32,6 +34,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 const USAGE: &str = "crush80 - per-key lights for the Wobkey Crush80 (needs our direct-mode firmware)
 
+  crush80 tui                  settings and a live picture of the board (also plain `crush80`)
+  crush80 window               the same in a new terminal window ($TERMINAL, else ghostty)
   crush80 daemon               own the keyboard (systemd user unit crush80.service runs it)
   crush80 lights still|music|off
   crush80 toggle               music on/off (off goes to the still look)
@@ -413,7 +417,8 @@ const BANDS: usize = 16;
 const WIDTH: f64 = NAV + 3.0;
 const NROWS: usize = 6;
 
-fn led_positions() -> Vec<(f64, usize)> {
+/// Every key: left edge and width (key units), row, and its LEDs.
+fn key_layout() -> Vec<(f64, f64, usize, std::ops::Range<usize>)> {
     use K::*;
     let one = |n: usize| (0..n).map(|_| Key(1.0, 1)).collect::<Vec<_>>();
     let mut rows: Vec<Vec<K>> = Vec::new();
@@ -449,22 +454,32 @@ fn led_positions() -> Vec<(f64, usize)> {
     r5.extend(one(3));
     rows.push(r5);
 
-    let mut out = Vec::new();
+    let (mut out, mut led) = (Vec::new(), 0);
     for (r, keys) in rows.iter().enumerate() {
         let mut x = 0.0;
         for k in keys {
             match *k {
                 At(a) => x = a,
                 Key(w, n) => {
-                    for i in 0..n {
-                        out.push(((x + w * (i as f64 + 0.5) / n as f64) / WIDTH, r));
-                    }
+                    out.push((x, w, r, led..led + n));
+                    led += n;
                     x += w;
                 }
             }
         }
     }
-    assert_eq!(out.len(), NKEYS, "LED map");
+    assert_eq!(led, NKEYS, "LED map");
+    out
+}
+
+fn led_positions() -> Vec<(f64, usize)> {
+    let mut out = Vec::new();
+    for (x, w, r, leds) in key_layout() {
+        let n = leds.len();
+        for i in 0..n {
+            out.push(((x + w * (i as f64 + 0.5) / n as f64) / WIDTH, r));
+        }
+    }
     out
 }
 
@@ -1726,6 +1741,7 @@ fn daemon(p: &Paths) -> i32 {
     let mut state = String::new();
     // the user's own lighting level: survives reconnects (memory) and restarts (file)
     let mut user_level: Option<u8> = fs::read_to_string(&p.level).ok().and_then(|s| s.trim().parse().ok());
+    let mut preview = tui::Preview::new();
     let mut status = |s: String| {
         if s != state {
             let _ = fs::write(&p.status, format!("{s}\n"));
@@ -1898,6 +1914,7 @@ fn daemon(p: &Paths) -> i32 {
                 dim = target;
             }
             let data = to_bytes(&frame, b.gamma, b.bright, cfg.level * dim);
+            preview.show(now, || to_bytes(&frame, true, b.bright, cfg.level * dim));
             if !b.up_to_date(&data) {
                 b.frame(&data)?;
             }
@@ -2005,6 +2022,8 @@ fn main() {
     let rest = if args.len() > 3 { args[3..].join(" ") } else { String::new() };
     let code = match cmd {
         "daemon" => daemon(&p),
+        "tui" => tui::run(&p),
+        "window" => tui::window(),
         "lights" => set(&p, "lights", arg),
         "colors" | "colours" => set(&p, "colors", arg),
         "brightness" => set(&p, "brightness", arg),
@@ -2051,6 +2070,7 @@ fn main() {
             println!("settings: {}", p.config);
             0
         }
+        "" if std::io::IsTerminal::is_terminal(&std::io::stdout()) => tui::run(&p),
         "" | "-h" | "--help" | "help" => {
             println!("{USAGE}");
             0

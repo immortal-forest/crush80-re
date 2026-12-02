@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Crush80 Keyboard
+GenericName=Keyboard lights
+Comment=Settings and a live picture of the Crush80's lights
+Exec=crush80 window
+Icon=input-keyboard
+Terminal=false
+Categories=Settings;HardwareSettings;
+Keywords=crush80;keyboard;rgb;lights;
