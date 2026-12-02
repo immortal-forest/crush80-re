@@ -124,7 +124,7 @@ const SPECS: &[Spec] = &[
         help: "theme (colours from theme.file, so they follow your wallpaper) | custom | rainbow",
         head: "\n# ── colours ──" },
     Spec { key: "theme.file", default: "~/.cache/wal/colors.json", check: Check::Any,
-        help: "any JSON with hex colours: pywal, wallust, matugen output, ...", head: "" },
+        help: "a colour file: JSON (pywal, wallust, matugen) or `name = #hex` lines (kitty, hyprland, css, ...)", head: "" },
     Spec { key: "theme.from", default: "color4", check: Check::Any,
         help: "a key in theme.file (color4, primary, source_color, ...) or a #hex colour", head: "" },
     Spec { key: "theme.to", default: "color2", check: Check::Any, help: "where the gradient ends", head: "" },
@@ -160,7 +160,7 @@ const SPECS: &[Spec] = &[
         help: "off | glow (a pressed key lights up and fades) | ripple (a ring spreads from it)",
         head: "\n# ── keys you press (need host/61-crush80-keys.rules) ──" },
     Spec { key: "typing.color", default: "white", check: Check::Color(&["white", "from", "to"]),
-        help: "white | from / to (the gradient's ends) | #hex", head: "" },
+        help: "white | from / to (the gradient's ends) | a colour name from theme.file | #hex", head: "" },
     Spec { key: "typing.fade", default: "0.8", check: Check::Num(0.1, 5.0), help: "seconds", head: "" },
     Spec { key: "idle", default: "0", check: Check::Num(0.0, 240.0),
         help: "minutes without a key press before the lights fade out (not while music plays); 0 = never", head: "" },
@@ -174,11 +174,16 @@ fn is_hex(s: &str) -> bool {
     s.len() == 7 && s.starts_with('#') && s[1..].chars().all(|c| c.is_ascii_hexdigit())
 }
 
+/// A theme colour's name (color4, primary, colors.dark.primary, ...).
+fn is_name(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c))
+}
+
 fn check(sp: &Spec, v: &str) -> Result<(), String> {
     let ok = match &sp.check {
         Check::Words(w) => w.contains(&v),
         Check::Num(lo, hi) => v.parse::<f64>().is_ok_and(|n| n >= *lo && n <= *hi),
-        Check::Color(w) => w.contains(&v) || is_hex(v),
+        Check::Color(w) => w.contains(&v) || is_hex(v) || is_name(v),
         Check::Colors => !v.is_empty() && v.split_whitespace().all(is_hex),
         Check::Any => !v.is_empty(),
     };
@@ -189,7 +194,7 @@ fn takes(sp: &Spec) -> String {
     match &sp.check {
         Check::Words(w) => w.join(" | "),
         Check::Num(lo, hi) => format!("{lo}-{hi}"),
-        Check::Color(w) => format!("{} | #rrggbb", w.join(" | ")),
+        Check::Color(w) => format!("{} | a theme colour name | #rrggbb", w.join(" | ")),
         Check::Colors => "#rrggbb [#rrggbb ...]".into(),
         Check::Any => "text".into(),
     }
@@ -634,6 +639,7 @@ enum Pal {
 /// The colours, worked out from the settings (and the theme file).
 #[derive(Clone, PartialEq)]
 struct Look {
+    typing: Option<Hs>, // typing.color when it names a theme colour
     pal: Pal,
     logo: Hs,
     label: String,
@@ -699,13 +705,102 @@ fn find_hex(v: &serde_json::Value, key: &str) -> Option<String> {
     dfs(v, key)
 }
 
+/// Every colour a theme file names, in file order: (name, #rrggbb). JSON (pywal, wallust, matugen, ...)
+/// by key (a name used twice for different colours gets its dotted path); otherwise plain text, one
+/// colour per line: `name = #hex`, `name: #hex;`, `$name = rgba(hexff)`, `@define-color name #hex`,
+/// kitty's `name #hex`, and bare `#hex` lines (pywal's colors file) as color0, color1, ...
+fn theme_palette(text: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(text) {
+        fn walk(v: &serde_json::Value, path: &str, root: &serde_json::Value, out: &mut Vec<(String, String)>) {
+            let Some(m) = v.as_object() else { return };
+            for (k, x) in m {
+                let full = if path.is_empty() { k.clone() } else { format!("{path}.{k}") };
+                match x.as_str().filter(|s| is_hex(s)) {
+                    Some(h) => {
+                        let h = h.to_lowercase();
+                        let name = if find_hex(root, k).is_some_and(|f| f.to_lowercase() == h) { k.clone() } else { full };
+                        if !out.iter().any(|(e, _)| *e == name) {
+                            out.push((name, h));
+                        }
+                    }
+                    None => walk(x, &full, root, out),
+                }
+            }
+        }
+        walk(&v, "", &v, &mut out);
+        return out;
+    }
+    let hex_at = |b: &[u8], i: usize| -> bool { b.len() >= i + 6 && b[i..i + 6].iter().all(u8::is_ascii_hexdigit) };
+    let mut bare = 0;
+    for line in text.lines() {
+        let t = line.trim();
+        let b = t.as_bytes();
+        // where the colour starts: #rrggbb, or rgb(rrggbb) / rgba(rrggbbaa)
+        let found = (0..b.len()).find_map(|i| {
+            if b[i] == b'#' && hex_at(b, i + 1) && !b.get(i + 7).is_some_and(|c| c.is_ascii_alphanumeric() && !c.is_ascii_hexdigit()) {
+                Some((i, i + 1))
+            } else if b[i..].starts_with(b"rgba(") && hex_at(b, i + 5) {
+                Some((i, i + 5))
+            } else if b[i..].starts_with(b"rgb(") && hex_at(b, i + 4) {
+                Some((i, i + 4))
+            } else {
+                None
+            }
+        });
+        let Some((at, hex)) = found else { continue };
+        if t.starts_with("//") || (t.starts_with('#') && at != 0) {
+            continue; // a comment
+        }
+        let name = t[..at]
+            .trim_end_matches(|c: char| c.is_whitespace() || "=:\"'".contains(c))
+            .rsplit(|c: char| c.is_whitespace() || "=:".contains(c))
+            .next()
+            .unwrap_or("")
+            .trim_start_matches(['$', '@', '-', '*', '.'])
+            .trim_matches(['"', '\''])
+            .to_string();
+        let name = if name.is_empty() || name == "define-color" {
+            bare += 1;
+            format!("color{}", bare - 1)
+        } else {
+            name
+        };
+        if !out.iter().any(|(e, _)| *e == name) {
+            out.push((name, format!("#{}", t[hex..hex + 6].to_lowercase())));
+        }
+    }
+    out
+}
+
+/// A colour setting's #hex: itself if it's one, else its name looked up in the theme file's text.
+fn theme_hex(text: &str, key: &str) -> Option<String> {
+    if is_hex(key) {
+        return Some(key.to_string());
+    }
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(text) {
+        return find_hex(&v, key);
+    }
+    theme_palette(text).into_iter().find(|(k, _)| k == key).map(|(_, h)| h)
+}
+
 fn look(c: &Cfg) -> Look {
+    let text = fs::read_to_string(&c.theme_file).ok();
+    let typing = match c.typing_color.as_str() {
+        "white" | "from" | "to" => None,
+        k => Some(text.as_deref().and_then(|t| theme_hex(t, k)).and_then(|h| led_hue(&h, 1.0))),
+    };
+    Look { typing, ..look_colours(c, text.as_deref()) }
+}
+
+fn look_colours(c: &Cfg, text: Option<&str>) -> Look {
     let sat = c.saturation;
     match c.colors.as_str() {
-        "rainbow" => Look { pal: Pal::Rainbow(sat), logo: Some((0.5, sat)), label: "rainbow".into(), problem: None },
+        "rainbow" => Look { typing: None, pal: Pal::Rainbow(sat), logo: Some((0.5, sat)), label: "rainbow".into(), problem: None },
         "custom" => {
             let stops: Vec<Hs> = c.custom.iter().map(|h| led_hue(h, sat)).collect();
             Look {
+                typing: None,
                 logo: *stops.last().unwrap_or(&None),
                 pal: Pal::Stops(stops),
                 label: format!("custom {}", c.custom.join(" ")),
@@ -714,23 +809,22 @@ fn look(c: &Cfg) -> Look {
         }
         _ => {
             let fallback = |why: String| Look {
+                typing: None,
                 pal: Pal::Stops(vec![Some((0.03, sat)), Some((0.12, 0.9 * sat))]),
                 logo: Some((0.03, sat)),
                 label: "theme (fallback orange)".into(),
                 problem: Some(why),
             };
-            let Ok(text) = fs::read_to_string(&c.theme_file) else {
+            let Some(text) = text else {
                 return fallback(format!("can't read {}", c.theme_file));
             };
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
-                return fallback(format!("{} isn't JSON", c.theme_file));
-            };
-            let Some(from) = find_hex(&v, &c.theme_from) else {
+            let Some(from) = theme_hex(text, &c.theme_from) else {
                 return fallback(format!("no colour {} in {}", c.theme_from, c.theme_file));
             };
-            let to = find_hex(&v, &c.theme_to).unwrap_or_else(|| from.clone());
-            let logo = find_hex(&v, &c.theme_logo).unwrap_or_else(|| from.clone());
+            let to = theme_hex(text, &c.theme_to).unwrap_or_else(|| from.clone());
+            let logo = theme_hex(text, &c.theme_logo).unwrap_or_else(|| from.clone());
             Look {
+                typing: None,
                 pal: Pal::Stops(vec![led_hue(&from, sat), led_hue(&to, sat)]),
                 logo: led_hue(&logo, sat),
                 label: format!("theme {from} → {to}"),
@@ -1897,6 +1991,7 @@ fn daemon(p: &Paths) -> i32 {
                     "from" => lin(lk.at(0.0), 1.0),
                     "to" => lin(lk.at(1.0), 1.0),
                     "white" => lin(None, 1.0),
+                    _ if lk.typing.is_some() => lin(lk.typing.flatten(), 1.0),
                     hex => lin(led_hue(hex, 1.0), 1.0),
                 };
                 keys.paint(&mut frame, &pos, cfg.typing, colour, cfg.typing_fade);
