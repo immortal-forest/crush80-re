@@ -1037,8 +1037,12 @@ struct Keys {
     t: Instant,
 }
 
-const RIPPLE_SPEED: f64 = 14.0; // key units per second
-const RIPPLE_WIDTH: f64 = 0.9;
+// Slow and wide enough for the 2.4G dongle, which gets about two reports (18 LEDs) out per frame:
+// a thin, fast ring reached the board in torn pieces. The front is a soft edge with a longer tail
+// behind it, so each frame differs a little from the last.
+const RIPPLE_SPEED: f64 = 7.0; // key units per second
+const RIPPLE_WIDTH: f64 = 1.6; // the front's half-width, key units
+const RIPPLE_TAIL: f64 = 2.2; // the glow behind the front, times the width
 
 impl Keys {
     fn new() -> Keys {
@@ -1183,7 +1187,8 @@ impl Keys {
                 for &(cx, cr, at) in &self.ripples {
                     let age = now.duration_since(at).as_secs_f64();
                     let d = ((x - cx).powi(2) + (r - cr).powi(2)).sqrt();
-                    let ring = (-((d - age * RIPPLE_SPEED) / RIPPLE_WIDTH).powi(2)).exp();
+                    let u = (d - age * RIPPLE_SPEED) / RIPPLE_WIDTH;
+                    let ring = (-(if u < 0.0 { u / RIPPLE_TAIL } else { u }).powi(2)).exp();
                     h = h.max(ring * (1.0 - age / life).max(0.0).powi(2));
                 }
             }
