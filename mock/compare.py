@@ -21,7 +21,7 @@ def frame_rgb(h): b = bytes.fromhex(h); return [tuple(b[3 * i:3 * i + 3]) for i 
 scen = sorted({k.rsplit('|', 1)[0] for k in o if not k.startswith('meta')}, key=lambda s: list(o).index(s + '|status'))
 for s in scen:
     diffs = []
-    for f in ('status', 'sp', 'state80800', 'frame', 'spi', 'host', 'pkt'):
+    for f in ('status', 'sp', 'state80800', 'frame', 'spi', 'host', 'pal', 'pkt'):
         a, b = o[f'{s}|{f}'], p[f'{s}|{f}']
         if a == b: continue
         if f == 'state80800':
@@ -57,4 +57,32 @@ for name, (mask, lvl) in CASES.items():
             bad += 1
             if bad <= 5: print(f'EXPECTED FAIL {name} LED{i}: got {got[i]} want {want}')
 print(f'expected-value check: {len(CASES)} cases x 109 LEDs, {bad} mismatches')
-if bad: sys.exit(1)
+
+# v3.3 palette + packed frames (scenario 'pal' in MockTest.java), checked from first principles
+pbad = []
+def need(ok, what):
+    if not ok: pbad.append(what)
+PAL = [((16 * k + 1) & 255, 255 - 10 * k, 7 * k) for k in range(16)]
+nib = []
+for j in range(56): b = (37 * j + 11) & 255; nib += [b & 15, b >> 4]
+host = lambda tag: bytes.fromhex(p[f'pal|{tag}|host'])
+pal = lambda tag: bytes.fromhex(p[f'pal|{tag}|pal'])
+need(pal('pal_hi') == bytes(c for e in PAL for c in e), 'palette after FC 0/9 + FC 9/7')
+want = bytes(c for i in range(109) for c in PAL[nib[i]])
+need(host('pk56')[:327] == want, 'host colours after FB 0 + FB 56 = palette[nibble]')
+need(host('pk0')[:56 * 3] == want[:56 * 3] and host('pk0')[56 * 3:327] == host('pal_hi')[56 * 3:327], 'FB 0 sets LEDs 0-55 only')
+need(host('pk56')[327:] == host('pk0')[327:], 'FB 56 stops at LED 108 (nothing past the host colours changes)')
+for tag, lvl in (('encode', 9), ('bri4_encode', 4)):
+    got = spi_rgb(p[f'pal|{tag}|spi'])
+    exp = [tuple(LUT[PAL[nib[i]][c]] * BRI[lvl] >> 8 for c in range(3)) for i in range(109)]
+    need(got == exp, f'LED output {tag} = gamma22[palette colour] x brightness {lvl}')
+for tag in ('pal_n0', 'pal_n10', 'pal_over', 'pal_first16', 'pal_first255', 'pk_first109', 'pk_first255'):
+    need(pal(tag) == pal('bri4_encode') and host(tag) == host('bri4_encode'), f'{tag} ignored')
+need(host('pk108')[:108 * 3] == host('bri4_encode')[:108 * 3] and host('pk108')[108 * 3:327] == bytes(PAL[3]) and host('pk108')[327:] == host('bri4_encode')[327:],
+     'FB 108 sets LED 108 only (low nibble 3)')
+need(pal('pal15') == bytes(c for e in PAL[:15] for c in e) + bytes([9, 8, 7]), 'FC 15/1 sets entry 15 only')
+q = bytes.fromhex(p['pal_query|after|pkt'])
+need(q[4:8] == b'RGB\x03' and q[11] == 22 and q[12] == 1, 'query: RGB v3, gamma 22, byte 12 = 1')
+need(bytes.fromhex(o['pal_query|after|pkt'])[12] == 0, 'original firmware leaves byte 12 at 0')
+print(f'palette check: {len(pbad)} failures' + ''.join(f'\n  FAIL {x}' for x in pbad))
+if bad or pbad: sys.exit(1)

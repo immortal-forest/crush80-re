@@ -17,7 +17,8 @@ import via_backup, build_patch, ota
 STOCK = os.path.join(ROOT, 'images', 'keyboard_V0106.bin')
 STOCK_CRC = 0x071A0EAF
 PREVIOUS = {0x0F374392: 'patch v2 (flashed 2026-11-29)', 0x43EB38B4: 'patch v3 first build (flashed 2026-11-29)',
-            0x9DD57EFC: 'patch v3.1, no gamma (flashed 2026-11-29)'}   # earlier builds a board may still run
+            0x9DD57EFC: 'patch v3.1, no gamma (flashed 2026-11-29)',
+            0xD9B507ED: 'patch v3.2, gamma (flashed 2026-11-29)'}   # earlier builds a board may still run, or a rollback image
 
 def fail(msg): sys.exit(f'STOP: {msg}')
 def ok(msg): print(f'  ok   {msg}')
@@ -28,7 +29,8 @@ def check_image(path):
     patched, _ = build_patch.build(stock)
     if img == stock: kind = 'stock V0106'
     elif img == patched: kind = 'patched V0106 (build_patch.py)'
-    else: fail(f'{path} is neither stock V0106 nor the current build_patch.py output; rebuild it')
+    elif struct.unpack_from('<I', img, len(img) - 4)[0] in PREVIOUS: kind = 'earlier build, ' + PREVIOUS[struct.unpack_from('<I', img, len(img) - 4)[0]]
+    else: fail(f'{path} is neither stock V0106, the current build_patch.py output nor an earlier build in PREVIOUS')
     if img[0x20:0x24] != b'KNLT' or img[6:8] != b'\x5d\x02': fail('Telink header missing')
     if struct.unpack_from('<I', img, 0x18)[0] != len(img): fail('size field != file length')
     if (len(img) - 4) % 16: fail('body not 16-byte aligned (OTA would end with error 0x0B)')

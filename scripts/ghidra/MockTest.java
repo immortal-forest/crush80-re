@@ -8,7 +8,7 @@ import java.io.*;
 import java.math.BigInteger;
 import java.util.*;
 public class MockTest extends GhidraScript {
-  static final long SENT = 0x0ffffff0L, GP = 0x80800, PKT = 0x80B98, RES = 0x9FD60, FLAG = 0x9FFF0, MAIN = 0x36D4;
+  static final long SENT = 0x0ffffff0L, GP = 0x80800, PKT = 0x80B98, RES = 0x9FD60, PALA = 0x9FD30, FLAG = 0x9FFF0, MAIN = 0x36D4;
   EmulatorHelper emu; PrintWriter out; String scen; int rom, fences; Set<Long> mmio = new TreeSet<>();
   BigInteger B(long v) { return BigInteger.valueOf(v); }
   void w(long a, int... v) { byte[] b = new byte[v.length]; for (int i = 0; i < v.length; i++) b[i] = (byte) v[i]; emu.writeMemory(toAddr(a), b); }
@@ -52,6 +52,7 @@ public class MockTest extends GhidraScript {
     out.println(scen + "|" + tag + "|frame|" + hex(0x81C74, 327));
     out.println(scen + "|" + tag + "|spi|" + hex(0x81DBC, 2616));
     out.println(scen + "|" + tag + "|host|" + hex(RES, 0x2A0));
+    out.println(scen + "|" + tag + "|pal|" + hex(PALA, 0x30));
     out.println(scen + "|" + tag + "|pkt|" + hex(PKT, 32));
     out.println(scen + "|" + tag + "|steps|" + status.replaceAll(".*steps=(\\d+).*", "$1"));
   }
@@ -86,9 +87,9 @@ public class MockTest extends GhidraScript {
   public void run() throws Exception {
     out = new PrintWriter(new FileWriter(getScriptArgs()[0]));
     // ---- both startup paths up to main, with garbage in the reserved bytes
-    byte[] junk = new byte[0x2A0]; Arrays.fill(junk, (byte) 0xAA);
-    fresh("boot_cold"); wb(RES, junk); dump("main", run(0x20000000L, MAIN, SENT));
-    fresh("boot_wake"); wb(RES, junk); dump("main", run(0x0L, MAIN, SENT));
+    byte[] junk = new byte[0x2D0]; Arrays.fill(junk, (byte) 0xAA);
+    fresh("boot_cold"); wb(PALA, junk); dump("main", run(0x20000000L, MAIN, SENT));
+    fresh("boot_wake"); wb(PALA, junk); dump("main", run(0x0L, MAIN, SENT));
     // ---- VIA command 0x07, both protocol selector values
     String[][] viaCases = {
       {"bri5", "7 3 1 5"}, {"eff6", "7 3 2 6"}, {"eff18", "7 3 2 18"}, {"eff19", "7 3 2 19"}, {"eff0", "7 3 2 0"},
@@ -139,6 +140,28 @@ public class MockTest extends GhidraScript {
     for (int m : new int[]{0, 3}) for (int at : new int[]{3, 40, 2000, 20000}) {
       fresh("nested_m" + m + "_" + at); pattern(); hostPattern(); magic(m); dump("after", nested(at));
     }
+    // ---- v3.3 palette + packed frames. Palette entry k = (16k+1, 255-10k, 7k); packed byte j = (37j+11) & 255.
+    // compare.py checks the palette, every host LED = palette[nibble] and the encoded output independently.
+    fresh("pal"); pattern(); hostPattern(); magic(3);
+    int[] p1 = new int[5 + 27], p2 = new int[5 + 21];
+    p1[0] = 7; p1[1] = 127; p1[2] = 252; p1[3] = 0; p1[4] = 9;
+    p2[0] = 7; p2[1] = 127; p2[2] = 252; p2[3] = 9; p2[4] = 7;
+    for (int k = 0; k < 16; k++) { int[] q = k < 9 ? p1 : p2; int o = 5 + 3 * (k < 9 ? k : k - 9); q[o] = (16*k+1) & 255; q[o+1] = 255 - 10*k; q[o+2] = 7*k; }
+    dump("pal_lo", via(p1)); dump("pal_hi", via(p2));
+    int[] k0 = new int[32], k1 = new int[32];
+    k0[0] = 7; k0[1] = 127; k0[2] = 251; k0[3] = 0; k1[0] = 7; k1[1] = 127; k1[2] = 251; k1[3] = 56;
+    for (int j = 0; j < 28; j++) { k0[4+j] = (37*j+11) & 255; k1[4+j] = (37*(j+28)+11) & 255; }
+    dump("pk0", via(k0)); dump("pk56", via(k1));
+    s = render(); s = enc(); dump("encode", s);
+    w(0x80876, 4); s = render(); s = enc(); dump("bri4_encode", s); w(0x80876, 9);
+    // must all be ignored: palette and host colours stay as they are (compare.py checks against pk56)
+    String[][] bad = { {"pal_n0", "7 127 252 0 0"}, {"pal_n10", "7 127 252 0 10 1 1 1"}, {"pal_over", "7 127 252 8 9 1 1 1"},
+                       {"pal_first16", "7 127 252 16 1 1 1 1"}, {"pal_first255", "7 127 252 255 1 1 1 1"},
+                       {"pk_first109", "7 127 251 109 255 255"}, {"pk_first255", "7 127 251 255 255 255"} };
+    for (String[] c : bad) dump(c[0], via(ints(c[1])));
+    // last LED alone, then the last palette entry alone
+    dump("pk108", via(7, 127, 251, 108, 0xF3)); dump("pal15", via(7, 127, 252, 15, 1, 9, 8, 7));
+    fresh("pal_query"); dump("after", via(7, 127, 253));
     fresh("render_eff6"); pattern(); s = render(); dump("render", s); s = enc(); dump("encode", s);
     out.println("meta|mmio_reads|" + mmio.size());
     out.close(); emu.dispose(); println("MOCKTEST done");

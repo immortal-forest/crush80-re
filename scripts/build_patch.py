@@ -6,6 +6,11 @@ Host protocol: normal 32-byte VIA reports, command 0x07, channel 0x7F. Nothing i
   07 7F FE <mask>   direct mode per group: bit 0 = keys (LEDs 0-91), bit 1 = side bar + logo (LEDs 92-108),
                     0 = all stock. RAM only; a magic word, so power-on RAM junk reads as off. mask > 3 is ignored.
   07 7F <first> <n> R G B ...   set n (1..9) LED colours from LED <first>, first + n <= 109
+  07 7F FC <first> <n> R G B ...   set palette entries first .. first+n-1 (n 1..9, first + n <= 16). RAM only
+  07 7F FB <first> <28 bytes>      up to 56 LEDs from LED <first> (< 109), each a 4-bit palette index (low nibble
+                    first), stopping at LED 108: each LED gets the palette colour as it is when the packet arrives,
+                    so a later palette change doesn't recolour it. The query's reply byte 12 = 1 says these exist
+                    (v3.2 echoes the host's own byte 12, 0, and ignores FB/FC: first 251/252 fails its range check).
 A group in direct mode is overwritten with the host colours (gamma 2.2 table, then times the stock brightness table) in the regular
 frame only (the encoder call at 0x2000C9EC); blanking for lights-off, power-off and sleep and the indicator
 blinks stay stock; the stock effect keeps running underneath and owns the other group, lights-off, sleep and
@@ -14,13 +19,13 @@ indicator states. The stock effect, brightness etc. are untouched.
 Patch sites (V0106 only, checked byte for byte):
   0x2000DBAC  VIA cmd 0x07 entry (addigp a5,0x74) -> j stubA   (before the protocol-9 selector check)
   0x2001518C  LED encoder entry                  -> j stubB
-  0x20000044 / 0x200001CE  both startup paths: stack top 0xA0000 -> 0x9FD60 (reserves 672 bytes)
+  0x20000044 / 0x200001CE  both startup paths: stack top 0xA0000 -> 0x9FD30 (reserves 720 bytes)
 No new code runs before main: the only startup change is those two immediates. With direct mode off, or for any
 caller but the regular frame, the hook is read-only: no stack, no stores, 2 scratch registers the encoder clobbers.
 The encoder hook saves the stock frame, overwrites the chosen groups, and points the encoder's return at stub C,
 which puts the stock frame back: stock effects never see host colours, and turning a group off returns it to
 the stock effect at once.
-Reserved RAM: 0x9FD60 host colours (109 x RGB), 0x9FEA8 stock frame shadow, 0x9FFF0 mode word = MAGIC_BASE | mask,
+Reserved RAM: 0x9FD30 palette (16 x RGB, junk until the host sets it), 0x9FD60 host colours (109 x RGB), 0x9FEA8 stock frame shadow, 0x9FFF0 mode word = MAGIC_BASE | mask,
 0x9FFF4 saved return address. Not cleared at boot: after a warm reset old colours may come back until the host
 sends a frame or turns direct mode off."""
 import struct, sys, zlib, os
@@ -77,8 +82,10 @@ class Asm:
 
 FLASH = 0x20000000
 NLED, KEYS = 109, 92                          # LEDs the stock firmware drives; 0-91 keys, 92-108 side bar + logo
-RES = 0x2A0                                   # bytes reserved at the old stack top
-HB = 0xA0000 - RES                            # 0x9FD60: host colours, 109 x RGB
+RES = 0x2D0                                   # bytes reserved at the old stack top
+PAL = 0xA0000 - RES                           # 0x9FD30: palette, 16 x RGB (v3.3)
+HB = PAL + 0x30                               # 0x9FD60: host colours, 109 x RGB
+NPAL, PACKED = 16, 56                         # palette entries; LEDs in one packed report (28 bytes of nibbles)
 SHADOW = HB + 0x148                           # 0x9FEA8: stock frame, saved while the encoder runs
 FLAG, RA_SAVE = HB + 0x290, HB + 0x294        # 0x9FFF0 mode word, 0x9FFF4 encoder return address
 GAMMA_X10 = 22                                # host colours go through a gamma 2.2 table before brightness
@@ -104,6 +111,8 @@ def stubs(base):
     a.lbu('a2', 's1', 2); a.lbu('a3', 's1', 3)
     a.li('t0', 0xFE); a.beq('a2', 't0', 'Amode')
     a.li('t0', 0xFD); a.beq('a2', 't0', 'Aquery')
+    a.li('t0', 0xFC); a.beq('a2', 't0', 'Apal')
+    a.li('t0', 0xFB); a.beq('a2', 't0', 'Apk')
     a.addi('t0', 'a3', -1); a.sltiu('t0', 't0', 9); a.beqz('t0', 'Aexit')    # 1 <= n <= 9
     a.add('t1', 'a2', 'a3'); a.sltiu('t1', 't1', NLED + 1); a.beqz('t1', 'Aexit')  # first + n <= 109
     a.li32('a6', HB); a.slli('t2', 'a2', 1); a.add('t2', 't2', 'a2'); a.add('a6', 'a6', 't2')
@@ -120,6 +129,29 @@ def stubs(base):
     a.li32('a6', FLAG); a.lw('t1', 'a6', 0); a.li32('t2', MAGIC_BASE); a.sub('t0', 't1', 't2')
     a.sltiu('t2', 't0', 4); a.bnez('t2', 'Aq1'); a.li('t0', 0)                   # junk word reads as mask 0
     a.L('Aq1'); a.sb('t0', 's1', 8); a.li('t0', NLED); a.sb('t0', 's1', 9); a.li('t0', KEYS); a.sb('t0', 's1', 10)
+    a.li('t0', 1); a.sb('t0', 's1', 12)                                         # byte 12: palette + packed
+    a.j('Aexit')
+    # FC <first> <n> RGB..: palette entries, then the colour copy loop above (a4 src, a6 dst, t2 bytes)
+    a.L('Apal'); a.lbu('t1', 's1', 4)                                           # t1 = n
+    a.addi('t0', 't1', -1); a.sltiu('t0', 't0', 9); a.beqz('t0', 'Aexit')    # 1 <= n <= 9
+    a.add('t2', 'a3', 't1'); a.sltiu('t2', 't2', NPAL + 1); a.beqz('t2', 'Aexit')   # first + n <= 16
+    a.li32('a6', PAL); a.slli('t2', 'a3', 1); a.add('t2', 't2', 'a3'); a.add('a6', 'a6', 't2')
+    a.slli('t2', 't1', 1); a.add('t2', 't2', 't1'); a.addi('a4', 's1', 5); a.j('Aloop')
+    # FB <first> <28 B>: t1 = LEDs to set = min(109 - first, 56), a6 = HB + 3 first, a4 = index bytes
+    a.L('Apk'); a.sltiu('t0', 'a3', NLED); a.beqz('t0', 'Aexit')             # first < 109
+    a.li('t1', NLED); a.sub('t1', 't1', 'a3')
+    a.sltiu('t0', 't1', PACKED + 1); a.bnez('t0', 'Apk1'); a.li('t1', PACKED)
+    a.L('Apk1')
+    a.li32('a6', HB); a.slli('t2', 'a3', 1); a.add('t2', 't2', 'a3'); a.add('a6', 'a6', 't2')
+    a.addi('a4', 's1', 4)
+    def put_entry():                                                            # HB[a6..a6+2] = PAL[t2]; a6 += 3
+        a.li32('a2', PAL); a.slli('a3', 't2', 1); a.add('a3', 'a3', 't2'); a.add('a2', 'a2', 'a3')
+        for k in range(3): a.lbu('a3', 'a2', k); a.sb('a3', 'a6', k)
+        a.addi('a6', 'a6', 3); a.addi('t1', 't1', -1)
+    a.L('Apkl'); a.lbu('t0', 'a4', 0)
+    a.andi('t2', 't0', 15); put_entry(); a.beqz('t1', 'Aexit')                 # low nibble: even LED
+    a.srli('t2', 't0', 4); put_entry(); a.beqz('t1', 'Aexit')                  # high nibble: odd LED
+    a.addi('a4', 'a4', 1); a.j('Apkl')
     a.L('Aexit'); a.j(VIA_EXIT)
     # ---- stub B: encoder entry. Saves every register it touches, then runs the 2 displaced instructions.
     a.L('stubB')
