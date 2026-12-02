@@ -34,9 +34,9 @@ dongle, which carries one report per radio round trip. Protocol: the docstring o
 
 ## Lights daemon (`host/`)
 `crush80`, a small Rust daemon, drives the keys from the desktop on its own (no shell or rice needed). Colours
-come from any theme file, JSON or plain `name = #hex` lines (pywal's `~/.cache/wal/colors.json` by
-default, so they follow the wallpaper), your own colours or a rainbow. At rest the board shows a gradient, a drifting wave, a slow breath or one
-colour; with music on it plays whatever sound is on (bars, columns or a whole-board pulse) and settles back
+come from any theme file, JSON or plain `name = #hex` lines (pywal's `~/.cache/wal/colors.json` by default, so
+they follow the wallpaper), your own colours or a rainbow. At rest the board shows a gradient, a drifting wave,
+a slow breath or one colour; with music on it plays whatever sound is on (bars, columns or a whole-board pulse) and settles back
 when it stops. Optional typing effects (glow, ripple) and an idle fade read the keyboard's key presses. It is
 the only program that talks to the board while it runs, so stop it before flashing or running `per_key.py`.
 ```
