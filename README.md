@@ -28,7 +28,9 @@ python3 -I scripts/per_key.py off                      # back to the stock effec
 ```
 Works on the cable and the 2.4 GHz dongle. Colours go through a gamma 2.2 table in the firmware (send normal
 colour values, no host gamma), then scale with the keyboard's brightness. Nothing is saved
-to flash: a power cycle returns everything to stock.
+to flash: a power cycle returns everything to stock. v3.3 adds a 16-colour palette and packed frames (4-bit
+index per LED, 56 LEDs a report), so a whole frame takes 2 reports instead of 13; the daemon uses them over the
+dongle, which carries one report per radio round trip. Protocol: the docstring of `scripts/build_patch.py`.
 
 ## Lights daemon (`host/`)
 `crush80`, a small Rust daemon, drives the keys from the desktop on its own (no shell or rice needed). Colours
@@ -58,14 +60,15 @@ puts your level back when it stops. The music tuning values sit at the top of th
 ## Build, test, flash
 ```
 python3 -I scripts/build_patch.py           # images/keyboard_V0106.bin -> build/keyboard_V0106_direct.bin
-scripts/mocktest.sh                         # Ghidra emulator: stock vs patched, 90 checkpoints + expected output
+scripts/mocktest.sh                         # Ghidra emulator: stock vs patched + independently computed expected output
 python3 -I scripts/via_backup.py save backups/<name>.json          # keymap + lighting, read-only
 python3 -I scripts/flash.py build/keyboard_V0106_direct.bin --backup backups/<name>.json          # dry run
 python3 -I scripts/flash.py build/keyboard_V0106_direct.bin --backup backups/<name>.json --flash  # asks FLASH
 python3 -I scripts/via_backup.py restore backups/<name>.json --apply --save-lighting
 ```
 Flash on the cable with the dongle unplugged. Every OTA flash resets the Fn-row keys and hue/saturation, so
-always restore afterwards. Back to stock: the same commands with `images/keyboard_V0106.bin`.
+always restore afterwards. Back to stock: the same commands with `images/keyboard_V0106.bin`; back to v3.2:
+`build/keyboard_V0106_direct_v3.2.bin` (built from the v3.2 `build_patch.py`, git `53f576e`).
 
 ## Safety rules
 - No SWS debugger is available: a firmware that crashes before USB starts cannot be recovered. The patch
@@ -88,6 +91,11 @@ always restore afterwards. Back to stock: the same commands with `images/keyboar
 | `host/` | the `crush80` lights daemon (Rust), its systemd unit, udev rule and `install.sh` |
 
 ## Status
+v3.3 flashed 2026-12-02 (CRC 0x819CC6A8) through our own `ota.py`: keymap restored (all 512 keys read back), palette
+and packed frames checked on the LEDs over cable and dongle (a red control, then 16-colour stripes). Dongle, daemon,
+music at cava's 45 fps: 1.7-2.0 reports a frame for bars, 1.3-1.4 for pulse, against about 5-6 partial chunks on v3.2
+(the 2.4 GHz link takes one report at a time, 7-25 ms each depending on how long since it connected). Cable: the
+daemon writes a whole frame before reading the echoes, 15-16 ms a full RGB frame (63-67/s) against 26-28 ms.
 v3.2 flashed 2026-11-29 (CRC 0xD9B507ED): gamma 2.2 on host colours, keymap restored, 300 full frames at 36 fps
 on the cable with no errors. Host colours apply only to the regular frame. Blanking for lights-off, power-off and
 sleep, and the indicator blinks, stay stock. Checked on v3.1, same frame path: 2.4 GHz full frame in 78 ms (about

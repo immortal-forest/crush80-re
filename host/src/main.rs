@@ -762,7 +762,8 @@ fn still_frame(c: &Cfg, l: &Look, t: &[f64], secs: f64) -> (Vec<Hs>, Vec<Rgb>) {
 // can't send faster than the echoes come back.
 const STOCK_HOLD: Duration = Duration::from_secs(10);
 const FRAME_MS: f64 = 60.0; // a slow link sends only as many reports per frame as fit in this
-const MIN_STEP: u32 = 4; // a chunk whose LEDs all moved less than this (0-255) isn't worth a report
+const MIN_STEP: u32 = 4;
+const PAL_SNAP: u32 = 8; // palette entries closer than this to the board's stay as they are // a chunk whose LEDs all moved less than this (0-255) isn't worth a report
 
 const BRI_TAB: [u32; 10] = [0, 21, 42, 63, 84, 105, 126, 147, 168, 192]; // firmware: out = gamma[v] * BRI_TAB[level] >> 8
 
@@ -781,6 +782,54 @@ fn min_visible(bright: u8) -> f64 {
 /// Linear light -> bytes for the board. Dim colours keep their hue: a channel that matters to the
 /// colour (>= 3 % of its strongest channel) is held at the smallest step the board can show, or a
 /// dim orange (mostly red, a little green) would round down to pure red.
+// ── palette frames (firmware v3.3, over the dongle) ──────────────────────────────────────────────
+// The dongle carries one 32-byte report per radio round trip, so a frame costs what its reports cost.
+// v3.3 takes a 16-colour palette (07 7F FC <first> <n> RGB.., 9 entries a report) and 4-bit indices
+// (07 7F FB <first> <28 B>, 56 LEDs a report): a whole frame in 2 reports plus changed entries,
+// against 13. An LED takes the palette colour as it is when its FB report arrives.
+
+fn dist(a: [u8; 3], b: [u8; 3]) -> u32 {
+    (0..3).map(|i| a[i].abs_diff(b[i]) as u32).max().unwrap()
+}
+
+fn nearest(pal: &[[u8; 3]], p: [u8; 3]) -> usize {
+    let d2 = |q: [u8; 3]| (0..3).map(|i| (p[i] as i32 - q[i] as i32).pow(2)).sum::<i32>();
+    (0..pal.len()).min_by_key(|&k| d2(pal[k])).unwrap()
+}
+
+/// Fit `pal` (16 entries, refined from last frame's so entries stay put) to the frame by k-means;
+/// returns each LED's index.
+fn fit_palette(pal: &mut Vec<[u8; 3]>, px: &[[u8; 3]]) -> Vec<usize> {
+    if pal.len() != 16 {
+        pal.clear();
+        pal.push(px[0]); // farthest-point start
+        while pal.len() < 16 {
+            let far = *px.iter().max_by_key(|&&p| pal.iter().map(|&q| dist(p, q)).min().unwrap()).unwrap();
+            pal.push(far);
+        }
+    }
+    for _ in 0..4 {
+        let mut sum = [[0u32; 4]; 16];
+        for &p in px {
+            let k = nearest(pal, p);
+            for c in 0..3 {
+                sum[k][c] += p[c] as u32;
+            }
+            sum[k][3] += 1;
+        }
+        for k in 0..16 {
+            let n = sum[k][3];
+            pal[k] = if n > 0 {
+                [0, 1, 2].map(|c| ((sum[k][c] + n / 2) / n) as u8)
+            } else {
+                // unused entry: move it to the worst-served LED
+                *px.iter().max_by_key(|&&p| dist(p, pal[nearest(pal, p)])).unwrap()
+            };
+        }
+    }
+    px.iter().map(|&p| nearest(pal, p)).collect()
+}
+
 fn to_bytes(frame: &[Rgb], fw_gamma: bool, bright: u8, level: f64) -> Vec<u8> {
     let lo = if fw_gamma { min_visible(bright) } else { 0.0 };
     let k = level * level; // perceptual master level -> linear light
@@ -798,21 +847,23 @@ fn to_bytes(frame: &[Rgb], fw_gamma: bool, bright: u8, level: f64) -> Vec<u8> {
 }
 
 // ── the keyboard ─────────────────────────────────────────────────────────────
-fn node() -> Option<String> {
-    for e in fs::read_dir("/sys/class/hidraw").ok()?.flatten() {
+/// Every Crush80 VIA interface, the cable first. With both plugged in only the one the keyboard is
+/// switched to answers (the dongle stays silent while the keyboard is on the cable), so the caller
+/// tries them in turn.
+fn nodes() -> Vec<String> {
+    let mut out: Vec<(usize, String)> = Vec::new();
+    let Ok(dir) = fs::read_dir("/sys/class/hidraw") else { return Vec::new() };
+    for e in dir.flatten() {
         let d = e.path();
         let Ok(dev) = fs::canonicalize(d.join("device")) else { continue };
         let devs = dev.to_string_lossy().to_uppercase();
-        if !IDS.iter().any(|i| devs.contains(i)) {
-            continue;
-        }
-        if let Ok(desc) = fs::read(d.join("device/report_descriptor")) {
-            if desc.starts_with(&VIA_RAW) {
-                return Some(format!("/dev/{}", e.file_name().to_string_lossy()));
-            }
+        let Some(rank) = IDS.iter().position(|i| devs.contains(i)) else { continue };
+        if fs::read(d.join("device/report_descriptor")).is_ok_and(|desc| desc.starts_with(&VIA_RAW)) {
+            out.push((rank, format!("/dev/{}", e.file_name().to_string_lossy())));
         }
     }
-    None
+    out.sort();
+    out.into_iter().map(|(_, n)| n).collect()
 }
 
 /// Why a frame stopped short.
@@ -852,6 +903,11 @@ fn poll_any(fds: &[i32], ms: i32) -> bool {
 
 struct Board {
     f: File,
+    cable: bool, // the cable takes a whole frame of reports before the echoes; the dongle only one at a time
+    palette: bool,               // firmware v3.3+: palette frames (used over the dongle; the cable keeps exact colours)
+    pal_fit: Vec<[u8; 3]>,       // the palette being fitted, frame to frame
+    pal_board: Option<Vec<[u8; 3]>>, // the palette on the board; None = unknown (power-on junk, or a send failed)
+    done: Option<Vec<u8>>,       // palette path: the frame last sent in full (the board shows its 16-colour version)
     last: Option<Vec<u8>>, // bytes last sent, per LED
     direct: bool,
     mask: u8,
@@ -870,8 +926,16 @@ impl Board {
     /// level when nothing else is known.
     fn open(path: &str, known: Option<u8>) -> Result<Board, Gone> {
         let f = OpenOptions::new().read(true).write(true).open(path)?;
+        let name = path.trim_start_matches("/dev/");
+        let cable = fs::canonicalize(format!("/sys/class/hidraw/{name}/device"))
+            .is_ok_and(|d| d.to_string_lossy().to_uppercase().contains(IDS[1]));
         let mut b = Board {
             f,
+            cable,
+            palette: false,
+            pal_fit: Vec::new(),
+            pal_board: None,
+            done: None,
             last: None,
             direct: false,
             mask: 0,
@@ -888,6 +952,7 @@ impl Board {
         if b.direct {
             b.mask = r[8];
             b.gamma = r[11] != 0;
+            b.palette = r[12] & 1 != 0; // v3.2 echoes our 0
             let now = b.x(&[0x08, 3, 1])?[3];
             b.user_level = if now == 9 { known.unwrap_or(9) } else { now };
             b.pin_level()?;
@@ -987,10 +1052,55 @@ impl Board {
         keys.into_iter().map(|(_, f, n)| (f, n)).collect()
     }
 
-    /// Send a frame: the chunks `pick` chooses, each waiting for its echo.
+    /// Send a frame: the chunks `pick` chooses. Over the dongle each waits for its echo (it drops a
+    /// report sent while it's busy); on the cable they all go out first and the echoes are checked
+    /// after (measured 2026-12-02: 13 in flight, 15 ms a frame against 27, none lost in 2600).
     fn frame(&mut self, data: &[u8]) -> Result<(), Gone> {
+        if self.palette && !self.cable {
+            return self.frame_palette(data);
+        }
         let todo = self.pick(data);
         let mut last = self.last.take().unwrap_or_else(|| vec![0; NLED * 3]);
+        if self.cable {
+            let at = Instant::now();
+            let packets: Vec<[u8; 33]> = todo
+                .iter()
+                .map(|&(first, n)| {
+                    let mut buf = [0u8; 33]; // report id 0 + 32 bytes
+                    buf[1..5].copy_from_slice(&[0x07, 0x7F, first as u8, n as u8]);
+                    buf[5..5 + n * 3].copy_from_slice(&data[first * 3..(first + n) * 3]);
+                    buf
+                })
+                .collect();
+            for buf in &packets {
+                self.f.write_all(buf)?;
+            }
+            for buf in &packets {
+                if !poll_in(self.f.as_raw_fd(), 500) {
+                    return Err(Gone::Board("no reply".into()));
+                }
+                let mut r = [0u8; 32];
+                if self.f.read(&mut r)? == 0 {
+                    return Err(Gone::Board("closed".into()));
+                }
+                if r[..4] != buf[1..5] {
+                    return Err(Gone::Board(format!("bad reply {:02x?}", &r[..6])));
+                }
+            }
+            for &(first, n) in &todo {
+                let r = first * 3..(first + n) * 3;
+                last[r.clone()].copy_from_slice(&data[r]);
+            }
+            if !todo.is_empty() {
+                let el = at.elapsed();
+                self.sent += todo.len() as u32;
+                self.spent += el;
+                let each = el.as_secs_f64() * 1000.0 / todo.len() as f64;
+                self.report_ms += (each - self.report_ms) * 0.1;
+            }
+            self.last = Some(last);
+            return Ok(());
+        }
         for (first, n) in todo {
             let r = first * 3..(first + n) * 3;
             let mut p = vec![0x07, 0x7F, first as u8, n as u8];
@@ -1002,13 +1112,91 @@ impl Board {
         Ok(())
     }
 
+    /// Is this frame on the board already (all of it, or its 16-colour version)?
+    fn up_to_date(&self, data: &[u8]) -> bool {
+        match self.palette && !self.cable {
+            true => self.last.is_some() && self.done.as_deref() == Some(data),
+            false => self.last.as_deref() == Some(data),
+        }
+    }
+
+    /// A frame as 16 colours (firmware v3.3, over the dongle): the palette entries the changed LEDs
+    /// need, then FB reports (56 LEDs each, each starting at the next LED with a visible change).
+    /// After a (re)connect or a failed send everything goes, both palette reports first (the board's
+    /// palette starts as junk).
+    fn frame_palette(&mut self, data: &[u8]) -> Result<(), Gone> {
+        let px: Vec<[u8; 3]> = data.chunks(3).map(|c| [c[0], c[1], c[2]]).collect();
+        let mut idx = fit_palette(&mut self.pal_fit, &px);
+        // an entry that only crept (well under the palette's own error) keeps the board's value: no report
+        if let Some(board) = self.pal_board.as_ref() {
+            let mut snapped = false;
+            for k in 0..16 {
+                if self.pal_fit[k] != board[k] && dist(self.pal_fit[k], board[k]) < PAL_SNAP {
+                    self.pal_fit[k] = board[k];
+                    snapped = true;
+                }
+            }
+            if snapped {
+                idx = px.iter().map(|&p| nearest(&self.pal_fit, p)).collect();
+            }
+        }
+        let fresh = self.last.is_none() || self.pal_board.is_none();
+        let mut last = self.last.take().unwrap_or_else(|| vec![0; NLED * 3]);
+        let mut board = self.pal_board.take().unwrap_or_else(|| vec![[0u8; 3]; 16]);
+        let on = |i: usize| [last[3 * i], last[3 * i + 1], last[3 * i + 2]];
+        let moved: Vec<bool> = (0..NLED).map(|i| fresh || dist(self.pal_fit[idx[i]], on(i)) >= MIN_STEP).collect();
+        let mut ranges = Vec::new();
+        let mut i = 0;
+        while i < NLED {
+            if moved[i] {
+                ranges.push(i.min(NLED - 56)); // a window that would run off the end slides back: same cost
+                i = ranges[ranges.len() - 1] + 56;
+            } else {
+                i += 1;
+            }
+        }
+        let mut used = [false; 16];
+        for &f in &ranges {
+            for i in f..(f + 56).min(NLED) {
+                used[idx[i]] = true;
+            }
+        }
+        // on any error below, last and pal_board stay None: everything goes again
+        for (first, n) in [(0usize, 9usize), (9, 7)] {
+            if fresh || (first..first + n).any(|k| used[k] && board[k] != self.pal_fit[k]) {
+                let mut p = vec![0x07, 0x7F, 0xFC, first as u8, n as u8];
+                for k in first..first + n {
+                    p.extend_from_slice(&self.pal_fit[k]);
+                }
+                self.x(&p)?;
+                board[first..first + n].copy_from_slice(&self.pal_fit[first..first + n]);
+            }
+        }
+        for &f in &ranges {
+            let mut p = vec![0x07, 0x7F, 0xFB, f as u8];
+            for j in 0..28 {
+                let at = |i: usize| if i < NLED { idx[i] as u8 } else { 0 };
+                p.push(at(f + 2 * j) | at(f + 2 * j + 1) << 4);
+            }
+            self.x(&p)?;
+            for i in f..(f + 56).min(NLED) {
+                last[3 * i..3 * i + 3].copy_from_slice(&board[idx[i]]);
+            }
+        }
+        self.last = Some(last);
+        self.pal_board = Some(board);
+        self.done = Some(data.to_vec());
+        Ok(())
+    }
+
     /// Keep the stock effect on static + the main colour, saved only when it changes (flash; the daemon
     /// waits until a new colour has held for STOCK_HOLD, so flicking through colours doesn't write
     /// flash, and stall the link, on every step).
     fn stock_colour(&mut self, main: Hs) -> Result<(), Gone> {
         let (hue, sat) = match main {
             None => (0u8, 0u8),
-            Some((h, s)) => (((h * 255.0 - 2.0).round() as i64).rem_euclid(256) as u8, (s * 255.0).round() as u8),
+            // the stock hue table's last entry (255) is black, not a hue: a red that lands there takes 254, pure red
+            Some((h, s)) => (((h * 255.0 - 2.0).round() as i64).rem_euclid(256).min(254) as u8, (s * 255.0).round() as u8),
         };
         let e = self.x(&[0x08, 3, 2])?[3];
         let c = self.x(&[0x08, 3, 4])?;
@@ -1615,12 +1803,12 @@ fn daemon(p: &Paths) -> i32 {
                 }
                 continue;
             }
-            match node().map(|n| Board::open(&n, user_level)) {
-                Some(Ok(b)) if b.direct => {
-                    eprintln!("crush80: keyboard connected (direct mode, firmware gamma {})", b.gamma);
+            match nodes().iter().find_map(|n| Board::open(n, user_level).ok().map(|b| (n.clone(), b))) {
+                Some((n, b)) if b.direct => {
+                    eprintln!("crush80: keyboard connected on {n} (direct mode, firmware gamma {})", b.gamma);
                     board = Some(b);
                 }
-                Some(Ok(_)) => {
+                Some(_) => {
                     status("keyboard found, but the direct-mode firmware is not on it".into());
                     next_try = now + Duration::from_secs(30);
                     continue;
@@ -1710,11 +1898,11 @@ fn daemon(p: &Paths) -> i32 {
                 dim = target;
             }
             let data = to_bytes(&frame, b.gamma, b.bright, cfg.level * dim);
-            if b.last.as_ref() != Some(&data) {
+            if !b.up_to_date(&data) {
                 b.frame(&data)?;
             }
             // a slow link sends a frame in parts: no resting until all of it is on the board
-            let behind = b.last.as_ref() != Some(&data);
+            let behind = !b.up_to_date(&data);
             if b.mask != 3 {
                 b.set_mask(3)?;
             }
@@ -1727,28 +1915,33 @@ fn daemon(p: &Paths) -> i32 {
                 look_s.push_str(&format!(" [{pr}]"));
             }
             let animated = matches!(cfg.still, Still::Wave | Still::Breathe) || dim != target;
+            // link stats over 2 s windows, whatever is showing
+            frames += 1;
+            let el = now.duration_since(fps_at).as_secs_f64();
+            if el >= 2.0 {
+                fps = frames as f64 / el;
+                per_sec = b.sent as f64 / el;
+                per_report = b.spent.as_secs_f64() * 1000.0 / b.sent.max(1) as f64;
+                (b.sent, b.spent) = (0, Duration::ZERO);
+                frames = 0;
+                fps_at = now;
+            }
+            // full-board updates a second: every palette frame is whole; RGB frames are 13 reports
+            let whole = if b.palette && !b.cable { fps } else { per_sec / 13.0 };
             if playing {
-                frames += 1;
-                let el = now.duration_since(fps_at).as_secs_f64();
-                if el >= 2.0 {
-                    fps = frames as f64 / el;
-                    per_sec = b.sent as f64 / el;
-                    per_report = b.spent.as_secs_f64() * 1000.0 / b.sent.max(1) as f64;
-                    (b.sent, b.spent) = (0, Duration::ZERO);
-                    frames = 0;
-                    fps_at = now;
-                }
                 let (g, f, t) = music.as_ref().map(|m| (m.gain, m.fill, m.top)).unwrap_or((1.0, 0.0, 0.0));
                 status(format!(
                     "music, {look_s}: playing; {fps:.0} frames/s, {per_sec:.0} reports/s at {per_report:.0} ms (the whole board {:.1}×/s); gain {g:.2}, tallest bars {t:.1}/6 rows, lower rows {:.0}% lit",
-                    per_sec / 13.0,
+                    whole,
                     f * 100.0
                 ));
             } else {
-                frames = 0;
-                fps_at = now;
-                (b.sent, b.spent) = (0, Duration::ZERO);
-                status(format!("{}, {look_s}", if music.is_some() { "music (quiet)" } else { "still" }));
+                let link = if animated || typing_on {
+                    format!("; {fps:.0} frames/s, {per_sec:.0} reports/s at {per_report:.0} ms (the whole board {:.1}×/s)", whole)
+                } else {
+                    String::new()
+                };
+                status(format!("{}, {look_s}{link}", if music.is_some() { "music (quiet)" } else { "still" }));
                 let since = now.elapsed();
                 let at = |fps: f64| Duration::from_secs_f64(1.0 / fps).saturating_sub(since);
                 match &music {
